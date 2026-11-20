@@ -1,3 +1,4 @@
+import {retestStop} from '../src/core/retest-stop.js';
 import {isFuturesJournal, journalChartSymbol, journalTargetExit} from './journal-instrument.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -55,7 +56,7 @@ export function planAnnotation(trade, bars, resolution) {
   let stopDistance=futures?20*tickSize:STOP;
   let stop = round(entryPrice + (short ? stopDistance : -stopDistance));
   let exitBand=null;
-  if(futures){
+  if(futures&&trade.stop_policy==='legacy'){
     // Entry views carry their own allocated fills, not the parent outcome.
     const cash=fills.reduce((sum,f)=>sum+(f.side==='SELL'?1:-1)*f.quantity*f.price,0);
     const outcome=trade.journal_trade_id?Math.sign(cash):String(trade.outcome).toLowerCase()==='win'?1:String(trade.outcome).toLowerCase()==='loss'?-1:Math.sign(cash);
@@ -66,6 +67,12 @@ export function planAnnotation(trade, bars, resolution) {
     if(exitBand==='target')target=bandExit.price;
     else {stop=final.price;stopDistance=Math.abs(stop-entryPrice);}
   }
+  let stopEvidence;
+  if(trade.stop_policy!=='legacy'){
+    stopEvidence=retestStop({entryPrice,entryCandleTime:entryTime,resolution,tickSize,direction:short?'short':'long',bars});
+    stop=stopEvidence.stop_price;stopDistance=stopEvidence.stop_distance;
+    if(futures){exitBand='target';const best=journalTargetExit({...trade,outcome:'Win',journal_trade_id:undefined});if((best.price-entryPrice)*(short?-1:1)>=0)target=best.price;else exitBand=null;}
+  }
   if (![entryPrice, target, stop].every(Number.isFinite)) throw Error(`Trade ${trade.id}: invalid candle prices`);
   return {
     id: trade.id, futures, position_policy:futures?'farthest_exit_v2':undefined, exit_band:exitBand, final_exit_price:final.price, symbol: trade.ticker, resolution: String(resolution),
@@ -74,7 +81,7 @@ export function planAnnotation(trade, bars, resolution) {
     start: { time: entryTime, price: entryPrice },
     end: { time: lastTime, price: target },
     mfe: { time: mfe.time, price: Number(short ? mfe.low : mfe.high) },
-    stop_price: stop, stop_distance: stopDistance,
+    stop_price: stop, stop_distance: stopDistance,stop_evidence:stopEvidence,
     fills: fills.map(fill => {
       const time = bucket(fill.millis, seconds);
       if (!byTime.has(time)) throw Error(`Trade ${trade.id}: fill candle ${fill.filled_time} is not loaded`);
@@ -357,7 +364,7 @@ export async function drawTradeAnnotations(plan, {disableSave=false,geometry:pro
       position_end_candle_time:plan.end.time,position_mfe_candle_time:plan.mfe.time,
       position_policy:plan.position_policy,exit_band:plan.exit_band,final_exit_price:plan.final_exit_price,
       position_entry_price:plan.start.price,position_target_price:plan.end.price,
-      position_stop_price:plan.stop_price,stop_distance:plan.stop_distance,position_rr:positionRRRead,position_tick_size:tickSize,
+      position_stop_price:plan.stop_price,stop_distance:plan.stop_distance,stop_evidence:plan.stop_evidence,position_rr:positionRRRead,position_tick_size:tickSize,
       position_stop_ticks:levels.stopLevel,position_profit_ticks:levels.profitLevel,
       resolution:plan.resolution,visible_range:view,transaction_markers:markers,
       layout_automated:true,visual_review_required:true};
@@ -398,7 +405,7 @@ export function prefillReview(snapshot, outputDir, annotated, skipped, snapshotP
       position_entry_price:result.position_entry_price,
       position_target_price:result.position_target_price,
       position_stop_price:result.position_stop_price,
-      stop_distance:result.stop_distance,
+      stop_distance:result.stop_distance,stop_evidence:result.stop_evidence,
       resolution:result.resolution,
       visible_range:result.visible_range,
       position_created_before_markers:true,

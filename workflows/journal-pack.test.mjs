@@ -105,7 +105,7 @@ test('notes-only journal pack saves supplied summaries, entry captures and daily
   else if(route==='/journal/daily-notes/'+date){daily.notes=c.notes;result=daily;}
   else if(route==='/journal/2938/entry-captures'){
    const ledger=journalEntries(row);if(c)entriesSaved=c;
-   result={...ledger,revision:entriesSaved?1:0,entries:ledger.entries.map(e=>({...e,rr:entriesSaved?.entries[0].rr??null,notes:entriesSaved?.entries[0].notes||'',stale:false}))};
+   result={...ledger,revision:entriesSaved?1:0,entries:ledger.entries.map(e=>({...e,rr:entriesSaved?.entries[0].rr??null,rr_metrics:entriesSaved?.entries[0].rr_metrics,notes:entriesSaved?.entries[0].notes||'',stale:false}))};
   }else if(route.includes('/entry-captures/')&&route.endsWith('/image'))result={chart:entriesSaved.entries[0].screenshot.base64};
   else if(route==='/journal/2938/image')result={chart};
   else if(route==='/journal/2938'&&c){if(c.propName==='chart'){chart=c.value;row.has_chart=true;}else row[c.propName]=c.value;result=row;}
@@ -117,7 +117,7 @@ test('notes-only journal pack saves supplied summaries, entry captures and daily
 });
 
 test('multi-entry pack seals separate journal tools, allocated fills and native RR; missing entry notes do not seal an input',async t=>{
- const {entryAnnotationSnapshot}=await import('./journal-entries.mjs');const {planAnnotation}=await import('./journal-annotate.mjs');const {publishJournalNotes}=await import('./journal-notes.mjs');
+ const {entryAnnotationSnapshot}=await import('./journal-entries.mjs');const {planAnnotation:currentPlanAnnotation}=await import('./journal-annotate.mjs');const planAnnotation=(trade,bars,resolution)=>currentPlanAnnotation({...trade,stop_policy:'legacy'},bars,resolution);const {publishJournalNotes}=await import('./journal-notes.mjs');
  const f=await fixture(t),parent=f.snapshot.trades[0];parent.quantity=2;parent.transactions.splice(1,0,{side:'BUY',quantity:1,price:1.1,filledTime:`${date}T13:48:07Z`});parent.transactions.at(-1).quantity=2;
  const original=f.review.trades[0],parentRow=reviewTemplate(f.snapshot,f.dir).trades[0];parentRow.chart_reviewed=true;parentRow.rr=original.rr;parentRow.rr_evidence=original.rr_evidence;parentRow.chart_annotations={...original.chart_annotations,transaction_markers:parentRow.chart_annotations.transaction_markers};parentRow.chart_annotations.transaction_markers.forEach((m,i)=>m.entity_id='parent-marker-'+i);f.review.trades=[parentRow];
  const views=entryAnnotationSnapshot(f.snapshot),entryReview=reviewTemplate(views.snapshot,f.dir);
@@ -139,4 +139,21 @@ test('trade-chart-only journal packs omit entry screenshots and entry save reque
  assert.deepEqual((await fs.readdir(f.pack)).filter(f=>f.endsWith('.png')),['trade-2938.png']);
  const {saveEntryCaptures}=await import('./journal-notes.mjs');
  assert.deepEqual(await saveEntryCaptures(f.pack,{},()=>{throw Error('No entry API calls permitted');}),[]);
+});
+
+test('new whole-trade pack seals all entry/exit RR without extra screenshots or notes',async t=>{
+ const {retestStop}=await import('../src/core/retest-stop.js');const {saveTradeRR}=await import('./journal-notes.mjs');
+ const f=await fixture(t),parent=f.snapshot.trades[0];parent.quantity=2;parent.transactions.splice(1,0,{side:'BUY',quantity:1,price:1.1,filledTime:`${date}T13:48:07Z`});parent.transactions.at(-1).quantity=2;
+ const old=f.review.trades[0],row=reviewTemplate(f.snapshot,f.dir).trades[0];Object.assign(row,{chart_reviewed:true,rr:old.rr,rr_evidence:old.rr_evidence});row.chart_annotations={...old.chart_annotations,transaction_markers:row.chart_annotations.transaction_markers};row.chart_annotations.transaction_markers.forEach((m,i)=>m.entity_id='fill-'+i);
+ f.evidence.sources[0].bars.unshift({time:start-60,open:99.7,high:100,low:99.5,close:99.9,volume:10});
+ const stop=retestStop({entryPrice:100,entryCandleTime:start,resolution:1,tickSize:.01,direction:'long',bars:f.evidence.sources[0].bars});Object.assign(row.chart_annotations,{stop_evidence:stop,stop_distance:stop.stop_distance,position_stop_price:stop.stop_price,position_tick_size:.01,final_exit_price:1.2});f.review.trades=[row];
+ await write(f.config.snapshot_path,f.snapshot);await write(f.config.review_path,f.review);await write(f.config.evidence_path,f.evidence);
+ await createPack({...f.config,notes_only:true,trade_chart_only:true},f.pack);
+ const manifest=JSON.parse(await fs.readFile(path.join(f.pack,'trade-rr.json')));assert.equal(manifest.trades[0].entries.length,2);assert.equal(manifest.trades[0].entries.flatMap(e=>e.rr_metrics.exit_rr).length,2);
+ assert.deepEqual((await fs.readdir(f.pack)).filter(f=>f.endsWith('.png')),['trade-2938.png']);
+ const ledger={source_fingerprint:manifest.trades[0].source_fingerprint,revision:0,entries:[]};let puts=0;
+ const api=async(route,body)=>{if(route.endsWith('/registry'))return {capabilities:{exit_rr:true,journal_trade_rr:true}};if(body){puts++;ledger.entries=manifest.trades[0].entries.map(e=>({entry_key:e.entry_key,rr_metrics:e.rr_metrics,whole_trade_native_rr_evidence:manifest.trades[0].native_rr_evidence,stale:false}));ledger.revision=1;}return structuredClone(ledger);};
+ const result=await saveTradeRR(f.pack,api);assert.equal(result[0].entries,2);assert.equal(puts,1);
+ const bad=async(route,body)=>{const r=await api(route,body);if(route.endsWith('/rr-metrics')&&!body&&r.entries.length)r.entries[0].rr_metrics.exit_rr[0].rr=999;return r;};
+ await assert.rejects(saveTradeRR(f.pack,bad),/read-back mismatch/);
 });

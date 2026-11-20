@@ -19,5 +19,6 @@ export async function preflightNotes(page,{base=process.env.TRADING_API_URL||'ht
  const response=await request(base.replace(/\/$/,'')+'/'+page+'/capture-notes/registry',{signal:AbortSignal.timeout(15000)});
  if(!response.ok)throw Error('Notes-only capture backend is unavailable; keep TradingView free');
  const status=await response.json();if(!status.ready)throw Error('Notes-only capture storage is not ready');
+ if(!status.capabilities?.exit_rr||(page==='journal'&&!status.capabilities?.journal_trade_rr))throw Error('Structured entry/exit RR storage is not ready');
  return {...status,tradingview_used:false};
 }

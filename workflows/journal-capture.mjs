@@ -1,3 +1,4 @@
+import {retestStop} from '../src/core/retest-stop.js';
 import {isFuturesJournal,firstJournalFill,journalStart,journalTargetExit} from './journal-instrument.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -123,9 +124,9 @@ export function validateChartAnnotations(review,trade) {
   if(!Number.isFinite(candleSeconds)||candleSeconds<=0)throw Error(`Invalid minute timeframe: ${trade.id}`);
   const expectedEnd=Math.floor(finalExit.time/1000/candleSeconds)*candleSeconds;
   if(Number(annotations.position_end_candle_time)!==expectedEnd)throw Error(`Position tool must extend to the final exit candle: ${trade.id}`);
-  const exitPolicy=futures&&['final_exit_v1','farthest_exit_v2'].includes(annotations.position_policy);
+  const exitPolicy=futures&&!annotations.stop_evidence&&['final_exit_v1','farthest_exit_v2'].includes(annotations.position_policy);
   if(exitPolicy&&(!['target','stop'].includes(annotations.exit_band)||annotations.final_exit_price!==finalExit.price))throw Error('Final exit evidence mismatch');
-  const expectedTargetRule=exitPolicy&&annotations.exit_band==='target'?(annotations.position_policy==='farthest_exit_v2'?'farthest_exit_fill':'final_exit_fill'):expectedTool==='short_position'?'mfe_low':'mfe_high';
+  const expectedTargetRule=(exitPolicy||futures&&annotations.stop_evidence)&&annotations.exit_band==='target'?(annotations.position_policy==='farthest_exit_v2'?'farthest_exit_fill':'final_exit_fill'):expectedTool==='short_position'?'mfe_low':'mfe_high';
   if(annotations.position_target_rule!==expectedTargetRule)throw Error(`Wrong position target rule: ${trade.id}`);
   const mfeTime=annotations.position_mfe_candle_time;
   const firstFillCandle=Math.floor(firstEntry.time/1000/candleSeconds)*candleSeconds;
@@ -134,12 +135,16 @@ export function validateChartAnnotations(review,trade) {
     if(!Number.isFinite(Number(annotations[key])))throw Error(`Position geometry requires ${key}: ${trade.id}`);
   }
   if(Number(annotations.position_end_candle_time)<Number(annotations.position_start_candle_time))throw Error(`Position endpoint precedes entry: ${trade.id}`);
-  const distance=exitPolicy&&annotations.exit_band==='stop'?Math.abs(firstEntry.price-finalExit.price):futures?20*annotations.position_tick_size:0.5;
+  const retest=annotations.stop_evidence;
+  if(retest){const checked=retestStop({entryPrice:Number(annotations.position_entry_price),entryCandleTime:expectedStart,resolution:trade.time_frame,tickSize:annotations.position_tick_size,direction:expectedTool==='short_position'?'short':'long',bars:[retest.retest_candle]});if(canonical(checked)!==canonical(retest))throw Error('Retest stop evidence mismatch');}
+  const distance=retest?retest.stop_distance:exitPolicy&&annotations.exit_band==='stop'?Math.abs(firstEntry.price-finalExit.price):futures?20*annotations.position_tick_size:0.5;
   if(futures&&(!Number.isFinite(distance)||distance<=0||Number(annotations.position_entry_price)!==firstEntry.price))throw Error('Exact futures entry and tick size required');
-  if(!Number.isFinite(Number(annotations.stop_distance))||Math.abs(Number(annotations.stop_distance)-distance)>1e-8)throw Error(`Position stop distance must be ${futures?'20 ticks':'$0.50'}: ${trade.id}`);
+  if(!Number.isFinite(Number(annotations.stop_distance))||Math.abs(Number(annotations.stop_distance)-distance)>1e-8)throw Error(`Position stop distance must match ${retest?'buffered retest candle':futures?'legacy 20 ticks':'legacy $0.50'}: ${trade.id}`);
   const entryPrice=Number(annotations.position_entry_price),targetPrice=Number(annotations.position_target_price),stopPrice=Number(annotations.position_stop_price);
-  const bandPrice=annotations.exit_band==='target'&&annotations.position_policy==='farthest_exit_v2'?journalTargetExit(trade).price:finalExit.price;
-  if(exitPolicy&&(annotations.exit_band==='target'?targetPrice:stopPrice)!==bandPrice)throw Error('Position band must match selected closing fill (farthest winning exit or final exit fill)');
+  const bandPrice=annotations.exit_band==='target'&&annotations.position_policy==='farthest_exit_v2'?journalTargetExit(annotations.stop_evidence?{...trade,outcome:'Win',journal_trade_id:undefined}:trade).price:finalExit.price;
+  if(retest&&annotations.final_exit_price!==finalExit.price)throw Error('Final exit evidence mismatch');
+  if(retest&&annotations.exit_band==='target'&&targetPrice!==bandPrice)throw Error('Position target must match best actual exit');
+  if(exitPolicy&&!retest&&(annotations.exit_band==='target'?targetPrice:stopPrice)!==bandPrice)throw Error('Position band must match selected closing fill (farthest winning exit or final exit fill)');
   const expectedStop=expectedTool==='short_position'?entryPrice+distance:entryPrice-distance;
   if(Math.abs(stopPrice-expectedStop)>1e-9)throw Error(`Position stop is on the wrong price: ${trade.id}`);
   if(expectedTool==='short_position'&&targetPrice>entryPrice)throw Error(`Short endpoint must use the lowest favorable price: ${trade.id}`);

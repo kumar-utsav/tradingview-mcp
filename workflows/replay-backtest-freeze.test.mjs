@@ -122,7 +122,7 @@ test('notes publication saves native RR and fails when backend does not retain i
  const records=info.trades.map((r,i)=>({id:i+1,tradingview_source_id:r.source_id,rr:null,notes:'',tags:[],replay_execution:r}));
  const request=async(url,options={})=>{
  const route=new URL(url).pathname;let value;
- if(route.endsWith('/registry'))value={ready:true,capabilities:{replay_fills:true,replay_entries:true}};
+ if(route.endsWith('/registry'))value={ready:true,capabilities:{exit_rr:true,replay_fills:true,replay_entries:true}};
  else if(route==='/ingestion/backtest/replay')value={records};
  else if(route==='/backtest/')value=records;
  else if(route==='/backtest/daily-notes')value=[];
@@ -140,7 +140,7 @@ test('default replay capture generates one journal-style tool per opening fill w
  const {captureReplayAnnotations}=await import('./replay-backtest-freeze.mjs');
  const f=await setup(t);f.evidence.drawings=[];
  const fills=f.snapshot.report.filledOrders,from=Math.floor(fills[0].utm/60000)*60,to=Math.floor(fills.at(-1).utm/60000)*60;
- f.evidence.bars=[];for(let time=from;time<=to;time+=60)f.evidence.bars.push([time,7730,7750,7700,7730,1]);
+ f.evidence.bars=[];for(let time=from-120;time<=to;time+=60)f.evidence.bars.push([time,7730,7750,7700,7730,1]);
  const plans=[];
  f.deps.captureAnnotations=(ledger,evidence,directory)=>captureReplayAnnotations(ledger,evidence,directory,{render:async plan=>{
   plans.push(plan);
@@ -159,7 +159,8 @@ test('default replay capture generates one journal-style tool per opening fill w
   assert.equal(plans[i].end.time,Math.floor(trade.exit_time/60000)*60);
   const exits=trade.transactions.filter(f=>f.side!==trade.transactions[0].side);
   if(trade.outcome==='Win')assert.equal(plans[i].end.price,trade.direction==='long'?Math.max(...exits.map(f=>f.price)):Math.min(...exits.map(f=>f.price)));
-  else assert.equal(plans[i].stop_price,exits.at(-1).price);
+  assert.equal(plans[i].stop_price,trade.direction==='long'?7699.5:7750.5);
+  assert.equal(plans[i].stop_evidence.buffer_ticks,2);
  }
 });
 
@@ -179,13 +180,14 @@ test('new app-fee captures publish modeled costs and verify the untouched source
  let feeSupport=false,posted=0;
  const request=async(url,options={})=>{
   const route=new URL(url).pathname;let value;
-  if(route.endsWith('/registry'))value={ready:true,capabilities:{replay_fills:true,replay_entries:true,modeled_replay_fees:feeSupport}};
+  if(route.endsWith('/registry'))value={ready:true,capabilities:{exit_rr:true,replay_fills:true,replay_entries:true,modeled_replay_fees:feeSupport}};
   else if(route==='/ingestion/backtest/replay'){
    posted++;const body=JSON.parse(options.body);assert.deepEqual(body.source_snapshot,f.snapshot);assert.deepEqual(body.fee_model,frozen.fee_model);
    records.push(...expected.trades.map((t,i)=>({id:i+1,tradingview_source_id:t.source_id,rr:null,notes:'',tags:[],setup_outcome:t.outcome,replay_execution:{...t,fee_model:expected.fee_model,source_report:f.snapshot.report}})));value={records};
   } else if(route==='/backtest/')value=records;
   else if(route==='/backtest/daily-notes')value=[];
   else if(route.endsWith('/image'))value={chart:(await fs.readFile(path.join(f.directory,`position-${Number(route.split('/')[2])}.png`))).toString('base64')};
+  else if(route.endsWith('/rr-metrics')){const {replayFinalRR}=await import('../src/core/final-rr.js');const record=records.find(r=>r.id===Number(route.split('/')[2]));record.replay_execution.rr_metrics=replayFinalRR(frozen.ledger.trades.find(t=>t.source_id===record.tradingview_source_id),frozen.ledger.trades);value=record.replay_execution.rr_metrics;}
   else if(options.method==='PUT'){const body=JSON.parse(options.body);records.find(r=>r.id===Number(route.split('/')[2]))[body.propName]=body.value;value={};}
   else throw Error('Unexpected route '+route);
   return {ok:true,headers:{get:()=>null},json:async()=>JSON.parse(JSON.stringify(value))};
@@ -194,6 +196,7 @@ test('new app-fee captures publish modeled costs and verify the untouched source
  feeSupport=true;const result=await publishNotes(f.directory,input,{base:'http://fixture',request});
  assert.equal(result.net_pnl,275.6);assert.equal(result.modeled_fees_verified,true);assert.equal(posted,1);
  assert.equal(records.reduce((n,r)=>n+r.replay_execution.commission,0),21.9);
+ assert(records.every(r=>Number.isFinite(r.replay_execution.rr_metrics.final_rr)));
 });
 
 test('automatic annotation failure never seals a released replay pack',async t=>{

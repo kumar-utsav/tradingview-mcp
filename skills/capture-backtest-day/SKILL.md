@@ -9,6 +9,9 @@ For captures and saved-pack continuations, follow the shared
 [chat-title step](/Users/utsav/Projects/tradingview-mcp/workflows/capture-chat-title.md)
 once the trading date and ticker are known.
 
+Before every new capture or explicit RR amendment, read [the shared capture RR policy](/Users/utsav/Projects/tradingview-mcp/workflows/capture-rr.md). It governs each entry/add’s buffered retest SL, Initial RR, best-exit Final RR, every FIFO-allocated scale-out/closing-fill RR, Details fields and independent API verification. It supersedes older stop/target/RR instructions below; legacy sealed packs keep their recorded policy.
+
+
 ## Replay capture from transactions — user update 2026-10-22
 
 New replay captures generate their own position tools from the paused replay
@@ -24,9 +27,9 @@ unchanged and resumable.
   own outcome and exits. Preserve reconciled lots, costs, ticks and ingestion IDs.
 - Use the shared journal annotation planner/renderer: anchor at the actual first
   fill price/candle, extend through the final closing candle, use the farthest
-  favorable actual closing fill as the winning target, and the final closing
-  fill as the losing stop. Winners keep the 20-tick display stop; losers keep
-  the in-window MFE target. Zero-result trades use the final-exit target.
+  favorable actual closing fill as the winning target. Apply the shared
+  buffered retest stop to every entry regardless of outcome.
+  Keep native display targets distinct from actual-exit RR metrics.
 - Display conventions are not historical planned risk or realized R. Verify
   instrument tick size and read back exact bands and TradingView native RR.
 - Show all fills with 12-point white BUY/SELL labels on green/red backgrounds
@@ -91,13 +94,12 @@ recovery on failure; do not claim success until read-back passes.
 
 ## Required position-tool RR
 
-Every captured trade and entry must retain the exact RR displayed by its uniquely
+Every required captured position tool must retain the exact RR displayed by its uniquely
 mapped TradingView long/short position tool. Read the native label during stage
 one, before chart release, and store the drawing ID, label, compact flag, numeric
 value and source as evidence. Refresh the read after tool changes. Copy that
 numeric value into the saved Details `rr` and independently read it back during
-stage two. Zero is valid; blank or unreadable RR prevents completion. Never
-substitute a ratio calculated from fills, P/L or tool geometry. This is displayed
+stage two. Zero is valid; blank or unreadable RR prevents completion. Keep this native label receipt separate from the execution-derived entry/exit RR metrics in the shared policy. This is displayed
 tool RR, not verified historical initial risk or realized R. Preserve sealed
 older packs; missing native evidence requires a coordinated amendment, never
 silent recapture after chart release.
@@ -119,8 +121,7 @@ Do not use tool targets, MFE, RR, commission-adjusted P/L or dollar multipliers 
 infer actual ticks. Without actual underlying/instrument fills and verified tick
 size, leave actual ticks unavailable with a reason; drawing geometry is insufficient.
 Option journal trades are explicitly excluded: add no tick metric or placeholder
-entry for them. Futures journal tools use the separately specified 20-tick policy;
-do not substitute the option annotation policy. Do not backfill or
+entry for them. All new entry stops follow the shared buffered retest policy using the verified chart tick size. Do not backfill or
 rewrite older sealed captures automatically.
 
 ## Exact futures fill annotations
@@ -140,19 +141,14 @@ annotations in finally, verify removal and original chart restoration, and keep
 annotation receipts in the sealed pack. Replay capture uses
 `futures-fill-annotations.mjs` through per-trade isolation hooks. Option journal
 annotations retain their current wick-based anchoring because option premium
-fills are not underlying chart prices. Futures journal tools use the 20-tick stop policy below; never apply the
-option $0.50 stop policy to futures.
+fills are not underlying chart prices. All new entry stops follow the shared buffered retest policy; preserve the distinction between actual futures prices and option underlying-chart anchors.
 
-## Futures journal stop — user update 2026-10-20
+## Entry, add and scale-out RR — current policy
 
-Use a fixed 20-tick display stop for futures journal long/short tools. Read and
-verify tick size from the actual futures chart metadata; stop distance is
-20 × tick size (MES: 5 points). Long stops are below actual opening fill price;
-short stops are above it. Start the tool on the actual first-fill candle at its
-exact fill price, including each add's independent entry view. Extend through
-the final allocated exit and retain the in-window MFE target. Read native tool
-RR after final geometry. Label every fill at its actual price/candle. Preserve
-option journal conventions, imported fills, P/L and actual order stops. This is
-an annotation/RR convention, not proof of the historical stop or realized R.
-Backtest tools retain their existing user-drawn stop/target; this default applies
-to generated futures journal tools.
+Follow [the shared capture RR policy](/Users/utsav/Projects/tradingview-mcp/workflows/capture-rr.md) for the exact formulas,
+retest stop evidence, sequential add eligibility, individual exit rows, native tool
+receipts, price-basis rules, guarded amendments and save/read-back completion.
+Every actual closing fill/allocation needs its own signed RR in Details; checking
+only Initial RR and Final RR is insufficient. Retain recovery if structured
+per-exit storage or complete read-back is unavailable. Workflow changes alone do
+not implement backend/UI support or authorize publishing pending captures.

@@ -1,3 +1,6 @@
+import {journalEntryMetrics} from '../src/core/journal-rr-metrics.js';
+import {retestStop} from '../src/core/retest-stop.js';
+import {finalRR,bestExit} from '../src/core/final-rr.js';
 import {isFuturesJournal,journalTargetExit} from './journal-instrument.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -6,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import {appendSummary} from './capture-notes.mjs';
 import {assertCapturePath} from './capture-paths.mjs';
 import {entryAnnotationSnapshot} from './journal-entries.mjs';
-import { fingerprint, isoDate, reviewTemplate, positionRR, validateChartAnnotations } from './journal-capture.mjs';
+import { fingerprint, isoDate, entryCandleTime, reviewTemplate, positionRR, validateChartAnnotations } from './journal-capture.mjs';
 
 // Deliberately no TradingView connection or API calls: continuation uses files only.
 const load = async file => JSON.parse(await fs.readFile(file,'utf8'));
@@ -25,13 +28,14 @@ function checkEvidence(evidence,snapshot,review) {
     if(!source?.bars?.length)throw Error(`Cached candles required: ${trade.id}`);
     for(const bar of source.bars)if(![bar.time,bar.open,bar.high,bar.low,bar.close].every(Number.isFinite)||bar.low>bar.high)throw Error('Invalid cached candle');
     const a=row.chart_annotations,step=Number(trade.time_frame)*60;
+    if(a.stop_evidence){const prior=source.bars.find(b=>b.time===a.stop_evidence.retest_candle.time);if(!prior||prior.high!==a.stop_evidence.retest_candle.high||prior.low!==a.stop_evidence.retest_candle.low)throw Error('Cached retest candle mismatch');}
     const times=[a.position_start_candle_time,...trade.transactions.map(t=>Math.floor(Date.parse(t.filledTime)/1000/step)*step)];
     if(times.some(time=>!source.bars.some(b=>b.time===time)))throw Error(`Cached entry/fill candle missing: ${trade.id}`);
     for(let time=Math.min(...times.slice(1));time<=a.position_end_candle_time;time+=step)if(!source.bars.some(b=>b.time===time))throw Error(`Cached trade-window gap: ${trade.id}`);
     const entry=source.bars.find(b=>b.time===a.position_start_candle_time);
     const short=a.position_tool==='short_position',window=source.bars.filter(b=>b.time>=Math.min(...times.slice(1))&&b.time<=a.position_end_candle_time);
     const extreme=short?Math.min(...window.map(b=>b.low)):Math.max(...window.map(b=>b.high));
-    if(a.position_entry_price!==(isFuturesJournal(trade)?[...trade.transactions].sort((a,b)=>Date.parse(a.filledTime)-Date.parse(b.filledTime))[0].price:(short?entry.low:entry.high))||a.position_target_price!==(['final_exit_v1','farthest_exit_v2'].includes(a.position_policy)&&a.exit_band==='target'?(a.position_policy==='farthest_exit_v2'?journalTargetExit(trade).price:[...trade.transactions].sort((a,b)=>Date.parse(a.filledTime)-Date.parse(b.filledTime)).at(-1).price):extreme))throw Error(`Cached entry/MFE mismatch: ${trade.id}`);
+    if(a.position_entry_price!==(isFuturesJournal(trade)?[...trade.transactions].sort((a,b)=>Date.parse(a.filledTime)-Date.parse(b.filledTime))[0].price:(short?entry.low:entry.high))||a.position_target_price!==(['final_exit_v1','farthest_exit_v2'].includes(a.position_policy)&&a.exit_band==='target'?(a.position_policy==='farthest_exit_v2'?journalTargetExit(a.stop_evidence?{...trade,outcome:'Win',journal_trade_id:undefined}:trade).price:[...trade.transactions].sort((a,b)=>Date.parse(a.filledTime)-Date.parse(b.filledTime)).at(-1).price):extreme))throw Error(`Cached entry/MFE mismatch: ${trade.id}`);
     const mfe=source.bars.find(b=>b.time===a.position_mfe_candle_time);
     if(!mfe||(short?mfe.low:mfe.high)!==extreme)throw Error(`Cached MFE candle mismatch: ${trade.id}`);
     for(const key of ['pm','pd','5m','15m']) {
@@ -78,6 +82,29 @@ export async function createPack(config,outputDir) {
   const gallery=`# Journal capture ${date}\n\nTradingView is released. Screenshots and native RR are captured; nothing has been saved to the journal yet. ${handoff}\n\n${ordered.map(t=>`## Trade ${t.number} | ID ${t.trade_id}\n\n${t.ticker} ${t.type} - entry ${t.entry_candle} - native RR ${review.trades.find(x=>x.id===t.trade_id).rr}\n\n![Trade ${t.number}](trade-${t.trade_id}.png)\n\n`).join('')}`;
   await fs.writeFile(path.join(packDir,'capture-pack.md'),gallery,{flag:'wx'});
   let entryOrdered;
+  if(config.notes_only&&config.trade_chart_only&&review.trades.some(r=>r.chart_annotations.stop_evidence)){
+    const views=entryAnnotationSnapshot(snapshot),records=[];
+    for(const parent of snapshot.trades){
+      const ledger=(await import('./journal-entries.mjs')).journalEntries(parent),receipt=review.trades.find(r=>r.id===parent.id).chart_annotations;
+      if(!receipt.stop_evidence)throw Error('Every new trade requires retest evidence');
+      const source=evidence.sources.find(x=>symbol(x.ticker)===symbol(parent.ticker)&&Number(x.time_frame)===Number(parent.time_frame));
+      const entries=[];
+      for(const e of ledger.entries){
+        const virtual=views.snapshot.trades.find(t=>t.entry_key===e.entry_key),step=Number(parent.time_frame)*60,futures=isFuturesJournal(parent),direction=futures?(e.transactions[0].side==='SELL'?'short':'long'):(String(parent.type).toLowerCase()==='put'?'short':'long');
+        const time=futures?Math.floor(Date.parse(e.entry_time)/1000/step)*step:entryCandleTime(virtual),candle=source.bars.find(b=>b.time===time);
+        if(!candle)throw Error('Frozen entry candle required');
+        const entryPrice=futures?e.entry_price:direction==='short'?candle.low:candle.high;
+        const stop=retestStop({entryPrice,entryCandleTime:time,resolution:parent.time_frame,tickSize:receipt.position_tick_size,direction,bars:source.bars});
+        const exits=ledger.entries.filter(other=>other.episode===e.episode&&other.entry_index>=e.entry_index).flatMap(other=>other.transactions.slice(1));
+        const exit_candles=exits.map(f=>{const time=Math.floor(Date.parse(f.filledTime)/1000/step)*step,c=source.bars.find(b=>b.time===time);if(!c)throw Error('Frozen exit candle required');return {filled_time:f.filledTime,...c};});
+        const input={entry_key:e.entry_key,entry_candle:candle,stop_evidence:stop,exit_candles,chart_annotations:{position_tool:direction==='short'?'short_position':'long_position',position_entry_price:entryPrice,position_start_candle_time:time,resolution:String(parent.time_frame),position_tick_size:receipt.position_tick_size,stop_distance:stop.stop_distance}};
+        entries.push({...input,rr_metrics:journalEntryMetrics(e,ledger,input)});
+      }
+      records.push({journal_id:parent.id,source_fingerprint:ledger.source_fingerprint,native_rr_evidence:receipt.position_rr,entries});
+    }
+    const bytes=JSON.stringify({version:1,date,trades:records},null,2);await fs.writeFile(path.join(packDir,'trade-rr.json'),bytes,{flag:'wx'});sealedFiles['trade-rr.json']=hash(bytes);
+  }
+
   if(config.notes_only&&!config.trade_chart_only){
     const views=entryAnnotationSnapshot(snapshot);
     let entryReview;
@@ -95,7 +122,22 @@ export async function createPack(config,outputDir) {
       if(row.rr!==positionRR(row.chart_annotations))throw Error('Native entry RR mismatch');
       const bytes=await fs.readFile(row.chart_path);if(!png(bytes)||imageIDs.has(hash(bytes)))throw Error('Unique PNG required for each journal entry');imageIDs.add(hash(bytes));
       const file=`entry-${mapped.virtual_id}.png`;await fs.writeFile(path.join(packDir,file),bytes,{flag:'wx'});sealedFiles[file]=hash(bytes);
-      entries.push({...mapped,rr:row.rr,rr_evidence:row.chart_annotations.position_rr,chart_annotations:row.chart_annotations,chart_file:file});
+      const parent=snapshot.trades.find(t=>t.id===mapped.journal_id);
+      // journalEntries already separates flat-to-flat episodes; use the episode of this opening fill.
+      const ledger=(await import('./journal-entries.mjs')).journalEntries(parent);
+      const current=ledger.entries.find(e=>e.entry_key===mapped.entry_key);
+      const candidates=ledger.entries.filter(e=>e.episode===current.episode&&e.entry_index>=current.entry_index).flatMap(e=>e.transactions.slice(1));
+      const source=evidence.sources.find(x=>symbol(x.ticker)===symbol(parent.ticker)&&Number(x.time_frame)===Number(parent.time_frame));
+      const futures=isFuturesJournal(parent),direction=row.chart_annotations.position_tool==='short_position'?'short':'long';
+      const exit_candles=candidates.map(fill=>{
+        const time=Math.floor(Date.parse(fill.filledTime)/1000/(Number(parent.time_frame)*60))*Number(parent.time_frame)*60;
+        const candle=source.bars.find(b=>b.time===time);
+        if(!candle)throw Error('Frozen actual exit candle required');
+        return {filled_time:fill.filledTime,...candle};
+      });
+      const best=bestExit(candidates.map((fill,i)=>({price:futures?fill.price:exit_candles[i].close,time:Date.parse(fill.filledTime)})),direction);
+      const rr_metrics={...finalRR({initialRR:row.rr,entryPrice:row.chart_annotations.position_entry_price,stopDistance:row.chart_annotations.stop_distance,direction,finalExitPrice:best.price,finalExitTime:best.time,positionSourceId:'journal:'+parent.id+':episode:'+current.episode,source:futures?'best_execution_exit_over_display_stop':'underlying_best_execution_exit_candle_close_over_display_stop'}),...(row.chart_annotations.stop_evidence?{stop_evidence:row.chart_annotations.stop_evidence}:{})};
+      entries.push({...mapped,rr_metrics,exit_candles,rr:row.rr,rr_evidence:row.chart_annotations.position_rr,chart_annotations:row.chart_annotations,chart_file:file});
     }
     checkEvidence(evidence,views.snapshot,{trades:entryReview.trades});
     const content=JSON.stringify({date,entries},null,2);await fs.writeFile(path.join(packDir,'entry-captures.json'),content,{flag:'wx'});sealedFiles['entry-captures.json']=hash(content);

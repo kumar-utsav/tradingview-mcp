@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { planAnnotation, placeLabels, prefillReview, positionToolLevels, validatePositionPrices, segmentIntersectsBox, preservePositionAnchors } from './journal-annotate.mjs';
+import { planAnnotation as currentPlanAnnotation, placeLabels, prefillReview, positionToolLevels, validatePositionPrices, segmentIntersectsBox, preservePositionAnchors } from './journal-annotate.mjs';
 import { captureJournalTradeImage, removeJournalAnnotations } from './journal-screenshot.mjs';
 import {journalChartSymbol} from './journal-instrument.mjs';
+
+const planAnnotation=(trade,bars,resolution)=>currentPlanAnnotation({...trade,stop_policy:'legacy'},bars,resolution);
 
 test('MES broker contracts use the continuous chart without changing other instruments',()=>{
   for(const ticker of ['MES','MESZ6','MESH27','MESZ2026','CME_MINI:MESU2027','MES1!','MES2!','/MESZ6'])
@@ -345,4 +347,16 @@ test('separate fills at the same exact anchor retain distinct clear labels',()=>
   const [a,b]=labels;
   assert.ok(a.bounds.right<b.bounds.left||b.bounds.right<a.bounds.left||a.bounds.bottom<b.bounds.top||b.bounds.bottom<a.bounds.top);
   assert.ok(Math.abs((a.label.x-a.anchor.x)*(b.label.y-b.anchor.y)-(a.label.y-a.anchor.y)*(b.label.x-b.anchor.x))>1e-7);
+});
+
+test('new generated tools use prior candle plus two ticks for both outcomes and directions',async()=>{
+ const {validateChartAnnotations}=await import('./journal-capture.mjs');
+ for(const side of ['BUY','SELL'])for(const win of [true,false]){
+  const short=side==='SELL',exit=100+(short?-1:1)*(win?3:-2);
+  const trade={id:1,type:'Futures',ticker:'MES',time_frame:1,date:'2026-09-24',entry_candle:'07:01',outcome:win?'Win':'Loss',instrument:{tick_size:.25},transactions:[{side,quantity:1,price:100,filledTime:new Date(t(1)*1000).toISOString()},{side:short?'BUY':'SELL',quantity:1,price:exit,filledTime:new Date(t(2)*1000).toISOString()}]};
+  const bars=[0,1,2].map(i=>({time:t(i),open:100,high:104,low:96,close:100}));
+  const plan=currentPlanAnnotation(trade,bars,'1');assert.equal(plan.stop_price,short?104.5:95.5);assert.equal(plan.stop_distance,4.5);assert.equal(plan.stop_evidence.buffer_ticks,2);
+  const result={id:1,chart_path:'/tmp/retest-stop-fixture.png',visible_range:{from:t(0)-60,to:t(2)+60},position_entity_id:'p',position_rr:{entity_id:'p',source:'tradingview_position_tool_label',label:'1',compact:true,value:1},position_policy:plan.position_policy,exit_band:plan.exit_band,final_exit_price:plan.final_exit_price,stop_evidence:plan.stop_evidence,position_tick_size:.25,position_start_candle_time:plan.start.time,position_end_candle_time:plan.end.time,position_mfe_candle_time:plan.mfe.time,position_entry_price:plan.start.price,position_target_price:plan.end.price,position_stop_price:plan.stop_price,stop_distance:plan.stop_distance,resolution:'1',transaction_markers:plan.fills.map(f=>({...f,entity_id:'m'+f.transaction_index,leader_entity_id:'l'+f.transaction_index,anchor_rule:'actual_fill_price',anchor_time:f.time,anchor_price:f.price}))};
+  const row=prefillReview({trades:[trade],groups:[]},'/tmp',[result],[]).trades[0];Object.assign(row.chart_annotations,{view_preserved:true,overlap_checked:true,screenshot_after_annotations:true});assert.doesNotThrow(()=>validateChartAnnotations(row,trade));
+ }
 });

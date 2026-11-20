@@ -185,6 +185,7 @@ test('live routing refuses an unrelated adapter with the same title', async () =
 for (const [brokerId, title, accountType, inReplay] of [
   ['Paper', 'Paper Trading', 'demo', false],
   ['REPLAYBROKER', 'Replay Broker', 'demo', true],
+  ['REPLAYBROKER', 'Replay Trading', 'demo', true],
   ['WEBULL', 'Webull', 'live', false],
   ['TRADESTATION', 'TradeStation', 'demo', false],
   ['TRADESTATION', 'TradeStation', 'live', false],

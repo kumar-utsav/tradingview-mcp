@@ -57,8 +57,8 @@ export async function orderInPage(request, policy) {
     const replay = trading.isInReplay();
     const inReplay = typeof replay?.value === 'function' ? replay.value() : replay;
     if (policy.mode === 'connected') {
-      const names = { Paper: 'Paper Trading', REPLAYBROKER: 'Replay Broker', WEBULL: 'Webull', TRADESTATION: 'TradeStation' };
-      if (!policy.brokerId || !policy.accountType || current.title !== names[current.id] || !['demo', 'live'].includes(current.accountType)) throw new Error('Unsupported connected broker/account');
+      const names = { Paper: ['Paper Trading'], REPLAYBROKER: ['Replay Broker', 'Replay Trading'], WEBULL: ['Webull'], TRADESTATION: ['TradeStation'] };
+      if (!policy.brokerId || !policy.accountType || !names[current.id]?.includes(current.title) || !['demo', 'live'].includes(current.accountType)) throw new Error('Unsupported connected broker/account');
       if (current.accountType === 'live' && policy.allowLive !== true) throw new Error('Live submission has not been explicitly enabled');
       if (['Paper', 'REPLAYBROKER'].includes(current.id) && current.accountType !== 'demo') throw new Error('Simulator account required');
     }

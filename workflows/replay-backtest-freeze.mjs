@@ -1,3 +1,4 @@
+import {replayFinalRR} from '../src/core/final-rr.js';
 import {planAnnotation,renderTrade} from './journal-annotate.mjs';
 import {annotateFuturesFills,cleanupFuturesFills} from './futures-fill-annotations.mjs';
 import {capturedTicks} from '../src/core/captured-ticks.js';
@@ -55,6 +56,7 @@ export async function captureReplayAnnotations(ledger,evidence,directory,{render
     trade.drawing={id:receipt.position_entity_id,match_basis:'generated_from_replay_fills',
       entry_time:plan.start.time,entry_price:plan.start.price,current_stop_distance:plan.stop_distance,
       current_target_distance:Math.abs(plan.end.price-plan.start.price),historical_initial_risk_verified:false};
+    trade.stop_evidence=receipt.stop_evidence;
     trade.position_rr=receipt.position_rr;
     trade.rr=positionRR({position_entity_id:trade.drawing.id,position_rr:trade.position_rr});
     trade.rr_evidence=`TradingView generated position tool label: ${trade.position_rr.label}`;
@@ -123,6 +125,7 @@ export async function freezeReplayDay(date,directory,{deps={},grouping='per_entr
   await unchanged(); // Includes restored geometry/range, replay clock and full report.
   if(images.length!==ledger.trades.length||images.some((im,i)=>im.source_id!==ledger.trades[i].source_id||!im.screenshot?.base64))throw Error('Incomplete or mismatched isolated replay screenshots');
   for(let i=0;i<images.length;i++)await write(path.join(directory,`position-${i+1}.png`),Buffer.from(images[i].screenshot.base64,'base64'));
+  for(const trade of ledger.trades)trade.rr_metrics=replayFinalRR(trade,ledger.trades);
   const frozen={version:1,capture_kind:'replay_fills',...(notesOnly?{notes_only:true}:{questionnaire_version:1}),idempotency_key:randomUUID(),frozen_at:new Date().toISOString(),
     ledger,evidence:{...evidence,graphics},screenshot_mapping:images.map((im,i)=>({source_id:im.source_id,file:`position-${i+1}.png`}))};
   if(notesOnly && readiness.capabilities?.modeled_replay_fees===true && /^(MES|MNQ)(1!|[FGHJKMNQUVXZ]\d{1,4})?$/.test(ledger.symbol.split(':').pop()))

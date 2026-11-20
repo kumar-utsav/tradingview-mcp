@@ -22,17 +22,33 @@ export async function saveEntryCaptures(pack,input,api){
    const note=explicit||(entries.length===1?input.trades.find(n=>n.trade_id===trade_id):null);
    if(!note||(!note.text?.trim()&&note.no_note!==true)||(note.text?.trim()&&note.no_note===true))throw Error('Each journal entry needs supplied notes or explicit no_note');
    const previous=baseline.entries.find(e=>e.entry_key===entry.entry_key);
-   rows.push({entry_key:entry.entry_key,rr:entry.rr,rr_evidence:entry.rr_evidence,chart_annotations:entry.chart_annotations,notes:appendSummary(previous?.notes,note.text),screenshot:{mime_type:'image/png',base64:(await fs.readFile(path.join(pack,entry.chart_file))).toString('base64')}});
+   rows.push({entry_key:entry.entry_key,rr:entry.rr,rr_evidence:entry.rr_evidence,rr_metrics:entry.rr_metrics,chart_annotations:entry.chart_annotations,exit_candles:entry.exit_candles,notes:appendSummary(previous?.notes,note.text),screenshot:{mime_type:'image/png',base64:(await fs.readFile(path.join(pack,entry.chart_file))).toString('base64')}});
   }
   let payload;try{payload=await load(requestFile);}catch(error){if(error.code!=='ENOENT')throw error;payload={request_id:path.basename(pack)+'/entries/'+trade_id,source_fingerprint:baseline.source_fingerprint,expected_revision:baseline.revision,entries:rows};await seal(requestFile,JSON.stringify(payload,null,2));}
   // Requests stay fixed across retries. Concurrent changes are rejected by the server.
   await api(`/journal/${trade_id}/entry-captures`,payload);
   const verify=await api(`/journal/${trade_id}/entry-captures`);
-  for(const entry of payload.entries){const row=verify.entries.find(e=>e.entry_key===entry.entry_key);if(!row||row.stale||row.rr!==entry.rr||row.notes!==entry.notes)throw Error('Entry note/RR read-back mismatch');
+  for(const entry of payload.entries){const row=verify.entries.find(e=>e.entry_key===entry.entry_key);if(!row||row.stale||row.rr!==entry.rr||row.notes!==entry.notes||(entry.rr_metrics&&!equal(row.rr_metrics,entry.rr_metrics)))throw Error('Entry note/RR read-back mismatch');
    const image=await api(`/journal/${trade_id}/entry-captures/${encodeURIComponent(entry.entry_key)}/image`);
    const sha=b=>createHash('sha256').update(b).digest('hex');if(sha(Buffer.from(image.chart,'base64'))!==sha(Buffer.from(entry.screenshot.base64,'base64')))throw Error('Entry screenshot read-back mismatch');
   }
   saved.push({trade_id,entry_count:payload.entries.length,verified:true});
+ }
+ return saved;
+}
+export async function saveTradeRR(pack,api){
+ let manifest;try{manifest=await load(path.join(pack,'trade-rr.json'));}catch(e){if(e.code==='ENOENT')return [];throw e;}
+ const registry=await api('/journal/capture-notes/registry');if(!registry.capabilities?.exit_rr||!registry.capabilities?.journal_trade_rr)throw Error('Structured journal exit RR backend required');
+ const saved=[];
+ for(const trade of manifest.trades){
+  const baseline=await api(`/journal/${trade.journal_id}/rr-metrics`);
+  if(baseline.source_fingerprint!==trade.source_fingerprint)throw Error('Journal fills changed since RR capture');
+  const file=path.join(pack,`trade-rr-request-${trade.journal_id}.json`);let payload;
+  try{payload=await load(file);}catch(e){if(e.code!=='ENOENT')throw e;payload={request_id:path.basename(pack)+'/trade-rr/'+trade.journal_id,source_fingerprint:trade.source_fingerprint,native_rr_evidence:trade.native_rr_evidence,expected_revision:baseline.revision,entries:trade.entries.map(({rr_metrics,...input})=>input)};await seal(file,JSON.stringify(payload,null,2));}
+  await api(`/journal/${trade.journal_id}/rr-metrics`,payload);
+  const verify=await api(`/journal/${trade.journal_id}/rr-metrics`);
+  for(const entry of trade.entries){const actual=verify.entries.find(e=>e.entry_key===entry.entry_key);if(!actual||actual.stale||!equal(actual.rr_metrics,entry.rr_metrics)||!equal(actual.whole_trade_native_rr_evidence,trade.native_rr_evidence))throw Error('Journal entry/exit RR read-back mismatch');}
+  saved.push({trade_id:trade.journal_id,entries:trade.entries.length,exits:trade.entries.reduce((n,e)=>n+e.rr_metrics.exit_rr.length,0),verified:true});
  }
  return saved;
 }
@@ -65,6 +81,7 @@ export async function publishJournalNotes(pack,inputPath,{base=process.env.TRADI
   const apply=services.applyReview||applyReview;
   await apply(review,fresh,{base,request,apply:false,preserveLegacyTags:true});
   const entryCaptures=await saveEntryCaptures(pack,input,api);
+  const tradeRR=await saveTradeRR(pack,api);
   const result=await apply(review,fresh,{base,request,apply:true,preserveLegacyTags:true});
   if(!result.complete)throw Error('Journal save remains incomplete');
   const dated=rows=>rows.find(row=>isoDate(row.date)===state.date);
@@ -77,7 +94,7 @@ export async function publishJournalNotes(pack,inputPath,{base=process.env.TRADI
   }
   const daily=dated(await api('/journal/daily-notes'));
   if(String(daily?.notes||'')!==expectedDaily||!equal(daily?.external_resources||[],dailyBefore?.external_resources||[]))throw Error('Daily note/resource read-back mismatch');
-  const complete={status:'complete',date:state.date,tradingview_used:false,trades:result.reviewed,entry_captures:entryCaptures,verification:{charts:true,native_rr:true,notes:true,daily_notes:true,imported_financial_fields_preserved:true,existing_tags_preserved:true},questionnaire:false,checklist_analysis:false};
+  const complete={status:'complete',date:state.date,tradingview_used:false,trades:result.reviewed,entry_captures:entryCaptures,trade_rr:tradeRR,verification:{charts:true,native_rr:true,notes:true,daily_notes:true,imported_financial_fields_preserved:true,existing_tags_preserved:true},questionnaire:false,checklist_analysis:false};
   await fs.writeFile(path.join(pack,'notes-only-complete.json'),JSON.stringify(complete,null,2));
   await cleanupCompletedPack(pack);
   return complete;
