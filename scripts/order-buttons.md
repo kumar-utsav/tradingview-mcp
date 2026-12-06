@@ -15,7 +15,8 @@ Real Webull/TradeStation order acceptance and execution remain unverified.
    If asked, bring the intended TradingView chart to the front; the launcher
    waits up to 30 seconds when Terminal has hidden the app. It never guesses a
    hidden destination. Keep its terminal open. It prints the broker, account type, contract, and readiness.
-4. Focus that chart, move the pointer to the desired price, and press a shortcut.
+4. Focus that chart, move the vertical crosshair over the desired candle (or into
+   empty chart space to select a price), and press a shortcut.
 
 The launcher finds Node.js on PATH or under `~/.nvm/versions/node/`; set
 `TV_ORDER_NODE` to override the executable. No login/reboot autostart is installed.
@@ -61,11 +62,27 @@ to TradingView unless its profile is configured that way.
 
 ## Order behavior
 
-- Pointer Y determines the absolute price, rounded to the instrument tick size.
-  Buy Limit/Sell Stop must be below the market; Sell Limit/Buy Stop above it.
+- When the vertical crosshair highlights a loaded candle, Buy Limit and Sell
+  Stop use its low minus two ticks; Buy Stop and Sell Limit use its high plus
+  two ticks. The pointer can be above or below the candle body/wick. The hovered
+  chart supplies both candle data and instrument tick size, including split panes.
+- In empty chart space, pointer Y supplies the price, rounded to the instrument
+  tick size. Moving off a candle never reuses that candle's captured price.
+  Adjusted candle extremes are aligned outward to a valid tick before applying
+  the two-tick buffer. Explicit CLI `--price` continues to use the supplied price.
+- Buy Limit/Sell Stop must be below the market; Sell Limit/Buy Stop above it.
   Marketable/already-triggered prices are rejected. Pending orders can fill later.
-- Each press creates a separate DAY entry order, without TP/SL, OCO, ticket reuse,
-  modification, or cancellation. Existing orders and positions are preserved
+- Candle-based Buy Stop and Sell Stop entries include a native stop-loss bracket:
+  Buy Stop enters at high + 2 ticks with SL at low − 2 ticks; Sell Stop enters at
+  low − 2 ticks with SL at high + 2 ticks. Candle-based limits and all empty-space
+  orders remain standalone entries. No take-profit is added.
+- The connected broker must advertise native order-bracket and stop-loss support.
+  The shortcut verifies the requested SL survives preparation and is attached in
+  the order read-back (or as a linked protective stop). If an entry is acknowledged
+  but its protection cannot be verified, the queue blocks for manual inspection;
+  it never retries the entry or submits a separate unlinked protective order.
+- Each press creates a separate DAY entry, without ticket reuse, modification,
+  or cancellation. Existing orders and positions are preserved
   by entry shortcuts; F19 is the explicit account-wide cancellation action.
 - Requests are serialized with a maximum queue of 64; held-key repeats are ignored.
   Captured requests expire after five seconds. An uncertain submission outcome

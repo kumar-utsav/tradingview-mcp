@@ -30,10 +30,11 @@ export function installKeys(mode, quantities, ownerId, brokerLabel) {
   };
   const feedback = text => enqueue({ feedback: text });
   feedback(mode === 'replay' ? 'REPLAY TRADING · historical simulated orders enabled' : mode === 'paper' ? 'PAPER TRADING · independent simulated orders enabled' : mode === 'connected' ? `${brokerLabel} · connected-account order shortcuts enabled` : mode === 'live' ? `LIVE ${brokerLabel} · real order submission enabled` : mode === 'broker-demo' ? `${brokerLabel} DEMO · simulated orders enabled` : `${brokerLabel} DRY RUN · nothing will be submitted`);
-  const capture = (requirePrice = true) => {
+  const capture = (requirePrice = true, side, type) => {
     if (!document.hasFocus() || document.visibilityState !== 'visible') throw new Error('Focus the connected TradingView tab');
     const trading = window.TradingViewApi?._tradingService?.trading();
-    let price, chartId;
+    let price, chartId, candle, stopLoss;
+    let priceSource = 'crosshair';
     let chartSymbol = trading.linking().value().symbol;
     if (requirePrice) {
       const api = window.TradingViewApi;
@@ -52,11 +53,35 @@ export function installKeys(mode, quantities, ownerId, brokerLabel) {
       // Each chart has its own price scale, independent of the last clicked chart.
       price = series.priceScale().coordinateToPrice((pointer.y - rect.top) * pane.height() / rect.height, series.firstValue());
       if (!Number.isFinite(price)) throw new Error('Chart price scale is not ready');
+      if (['buy', 'sell'].includes(side) && ['limit', 'stop'].includes(type)) {
+        const scale = chart.model().timeScale();
+        // The vertical crosshair selects a candle by X, independently of Y.
+        // Resolve on the hovered pane, including its CSS/canvas scaling.
+        const index = scale.coordinateToIndex((pointer.x - rect.left) * scale.width() / (rect.right - rect.left));
+        const bar = Number.isFinite(index) ? series.bars().valueAt(index) : null;
+        if (bar) {
+          const info = series.symbolInfo();
+          const tick = Number(info?.minmov) / Number(info?.pricescale);
+          if (!Number.isFinite(tick) || tick <= 0) throw new Error('Chart tick size is not ready');
+          if (![bar[0], bar[2], bar[3]].every(Number.isFinite) || bar[2] < bar[3]) throw new Error('Highlighted candle prices are not ready');
+          const above = (side === 'buy') === (type === 'stop');
+          // Align adjusted historical extremes outward before buffering so the
+          // final valid order price stays at least two ticks beyond the candle.
+          price = above ? (Math.ceil(bar[2] / tick - 1e-8) + 2) * tick : (Math.floor(bar[3] / tick + 1e-8) - 2) * tick;
+          price = Math.round(price * 1e8) / 1e8;
+          priceSource = 'candle';
+          candle = { time: bar[0], high: bar[2], low: bar[3], tickSize: tick };
+          if (type === 'stop') {
+            stopLoss = side === 'buy' ? (Math.floor(bar[3] / tick + 1e-8) - 2) * tick : (Math.ceil(bar[2] / tick - 1e-8) + 2) * tick;
+            stopLoss = Math.round(stopLoss * 1e8) / 1e8;
+          }
+        }
+      }
     }
     const broker = trading.activeBroker();
     const replayApi = window.TradingViewApi._replayApi || window.__tvOrderReplayController;
     const replayTime = replayApi?.currentDate?.() ?? replayApi?.replayCurrentDate?.();
-    return { price, chartId, capturedAt: Date.now(), chartSymbol,
+    return { price, chartId, priceSource, ...(candle ? { candle } : {}), ...(stopLoss !== undefined ? { stopLoss } : {}), capturedAt: Date.now(), chartSymbol,
       ...(broker.metainfo().id === 'REPLAYBROKER' ? { replaySession: broker.sessionId(), replayTime: typeof replayTime?.value === 'function' ? replayTime.value() : replayTime } : {}) };
   };
   const onKey = e => {
@@ -75,7 +100,7 @@ export function installKeys(mode, quantities, ownerId, brokerLabel) {
       }
       const [side, type] = [['buy', 'limit'], ['buy', 'stop'], ['sell', 'limit'], ['sell', 'stop']][index];
       const quantity = quantities[e.ctrlKey ? (e.shiftKey ? 3 : 2) : (e.shiftKey ? 1 : 0)];
-      enqueue({ request: { id: crypto.randomUUID(), side, type, quantity, ...capture() } });
+      enqueue({ request: { id: crypto.randomUUID(), side, type, quantity, ...capture(true, side, type) } });
     } catch (error) { feedback(error.message); }
   };
   document.addEventListener('keydown', onKey, true);
@@ -193,7 +218,7 @@ export async function serve({ mode, allowLive = false, quantities = [4, 3, 2, 1]
         display(result.uncertain ? 'CHECK ORDERS · ' + result.error : mode === 'dry-run' ? `DRY RUN · would cancel ${result.wouldCancel} pending orders` : `CANCEL ALL · ${result.cancelled} cancelled · ${result.remaining} remaining · ${result.filledDuringCancel} filled during cancellation`);
         return result;
       }
-      const summary = `${result.side} ${result.type} ${result.quantity} @ ${result.price} · ${result.symbol}`;
+      const summary = `${result.side} ${result.type} ${result.quantity} @ ${result.price}${result.stopLoss !== undefined ? ` · SL ${result.stopLoss}` : ''} · ${result.symbol}`;
       await display(result.uncertain ? 'CHECK ORDERS · ' + result.error : result.error ? 'REJECTED · ' + result.error : mode === 'dry-run' ? `DRY RUN · ${summary} · nothing submitted` : `${mode.toUpperCase()} · ${summary} · ID ${result.id} · ${result.status === 2 ? 'FILLED' : 'working'} · ${Math.round(result.totalMs)} ms`);
       return result;
     });
@@ -319,7 +344,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       await reconnectTo(status.target);
       const priceIndex = args.indexOf('--price');
       const snap = await sessionSnapshot();
-      const capture = priceIndex < 0 ? await evaluate('window.__tvOrderButtons.capture()') : { price: Number(args[priceIndex + 1]), capturedAt: Date.now(), chartSymbol: snap.chartSymbol, replaySession: snap.replaySession, replayTime: snap.replayTime };
+      const capture = priceIndex < 0 ? await evaluate(`window.__tvOrderButtons.capture(true,${JSON.stringify(side)},${JSON.stringify(type)})`) : { price: Number(args[priceIndex + 1]), capturedAt: Date.now(), chartSymbol: snap.chartSymbol, replaySession: snap.replaySession, replayTime: snap.replayTime };
       const result = await send({ action: 'order', request: { id: randomUUID(), side, type, quantity: Number(qty), ...capture } });
       console.log(JSON.stringify(result, null, 2));
       if (result.error) process.exitCode = 1;

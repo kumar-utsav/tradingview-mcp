@@ -16,12 +16,12 @@ function fixture(options = {}) {
   const calls = [];
   const cancellations = [];
   const broker = {
-    metainfo: () => ({ id: options.brokerId || 'Paper', title: options.title || 'Paper Trading' }),
+    metainfo: () => ({ id: options.brokerId || 'Paper', title: options.title || 'Paper Trading', configFlags: { supportOrderBrackets: options.supportBrackets !== false, supportStopLoss: options.supportBrackets !== false } }),
     currentAccount: () => options.account || 'demo-account', currentAccountType: () => options.accountType || 'demo', isConnected: () => true,
     sessionId: () => options.session || 'replay-session',
     symbolInfo: async () => ({ minTick: .25, qty: { min: 1, max: 100, step: 1 } }),
     quotesSnapshot: async () => options.quotes || ({ bid: 7614, ask: 7614.5 }),
-    createInitialPreOrder: async order => options.addBrackets ? { ...order, stopLoss: 7400 } : order,
+    createInitialPreOrder: async order => options.addBrackets ? { ...order, stopLoss: 7400 } : options.dropPreparedStop ? { ...order, stopLoss: undefined } : order,
     orders: async () => options.staleReplayCache ? [] : orders,
     _brokerConnection: { _brokerConnection: { currentAccountApi: () => ({ ordersCapability: { get: async () => orders } }) } },
     cancelOrder: async id => {
@@ -36,6 +36,8 @@ function fixture(options = {}) {
       calls.push({ ...order });
       if (options.throws) throw new Error('network lost');
       orders.push({ ...order, id: String(orders.length + 1), status: options.orderStatus || 6, message: options.orderMessage });
+      if (options.omitReadbackStop || options.childStop) delete orders.at(-1).stopLoss;
+      if (options.childStop) orders.push({ id: 'protective-stop', parentId: orders.at(-1).id, symbol: order.symbol, qty: order.qty, side: -order.side, type: 3, stopPrice: order.stopLoss, status: 6 });
       return undefined; // Desktop adapter can return no ID; read-back must work.
     },
   };
@@ -57,6 +59,43 @@ test('opposite-side and repeated orders retain each prior order with unique IDs'
   assert.deepEqual(f.orders.map(o => o.qty), [1, 2, 3, 4, 7]);
   assert.equal(f.orders[0].limitPrice, 7500);
   assert.ok(f.calls.every(o => !o.id && !o.parentId && !o.stopLoss && !o.takeProfit));
+});
+
+const candleStop = (side = 'buy', overrides = {}) => request({ side, type: 'stop', priceSource: 'candle',
+  candle: { time: 1700000000, high: 8000, low: 7500, tickSize: 0.25 },
+  price: side === 'buy' ? 8000.5 : 7499.5, stopLoss: side === 'buy' ? 7499.5 : 8000.5, ...overrides });
+test('candle stop entries include their opposite-candle protective stop for every size and side', async () => {
+  const f = fixture();
+  for (const side of ['buy', 'sell']) for (const quantity of [4, 3, 2, 1]) {
+    const r = candleStop(side, { quantity }), result = await f.run(r);
+    assert.equal(result.verified, true); assert.equal(result.stopLoss, r.stopLoss);
+    assert.equal(f.calls.at(-1).stopLoss, r.stopLoss);
+    assert.equal(f.calls.at(-1).takeProfit, undefined);
+  }
+  assert.equal(f.calls.length, 8); assert.equal(f.cancellations.length, 0);
+});
+test('native linked stop child also verifies protection', async () => {
+  const f = fixture({ childStop: true });
+  assert.equal((await f.run(candleStop())).verified, true);
+});
+for (const [name, r, options] of [
+  ['missing protective stop', candleStop('buy', { stopLoss: undefined }), {}],
+  ['stop on the entry side', candleStop('buy', { stopLoss: 8001 }), {}],
+  ['mismatched chart ticks', candleStop('buy', { candle: { time: 1700000000, high: 8000, low: 7500, tickSize: 1 } }), {}],
+  ['bracket on a limit entry', candleStop('buy', { type: 'limit' }), {}],
+  ['bracket on a crosshair entry', candleStop('buy', { priceSource: 'crosshair' }), {}],
+  ['unsupported native brackets', candleStop(), { supportBrackets: false }],
+  ['broker removes protection', candleStop(), { dropPreparedStop: true }],
+]) test(name + ' is rejected before placing the entry', async () => {
+  const f = fixture(options); await assert.rejects(f.run(r)); assert.equal(f.calls.length, 0);
+});
+test('an acknowledged entry without verified protection blocks the next queued entry', async () => {
+  const f = fixture({ omitReadbackStop: true }), q = new OrderButtonQueue();
+  const result = await q.enqueue({ ...candleStop(), id: 'bracket-one' }, r => f.run(r));
+  assert.equal(result.verified, false); assert.equal(result.uncertain, true);
+  assert.match(result.error, /stop.loss|protection/i); assert.equal(q.blocked, true);
+  await assert.rejects(q.enqueue({ ...candleStop(), id: 'bracket-two' }, r => f.run(r)));
+  assert.equal(f.calls.length, 1);
 });
 
 for (const [name, r, options, p, error] of [
@@ -121,6 +160,16 @@ test('uncertain result blocks subsequent queued submissions', async () => {
 const replayPolicy = { ...policy, mode: 'replay', broker: 'Replay Broker', replaySession: 'replay-session' };
 const replayRequest = overrides => request({ replaySession: 'replay-session', replayTime: 1700000000, ...overrides });
 const replayOptions = { brokerId: 'REPLAYBROKER', title: 'Replay Broker', inReplay: true };
+
+test('modern Replay acknowledges the candle stop bracket through its native order store', async () => {
+  const f = fixture({ ...replayOptions, title: 'Replay Trading', modernReplay: true, staleReplayCache: true, childStop: true });
+  for (const side of ['buy', 'sell']) {
+    const result = await f.run(replayRequest(candleStop(side)), { ...replayPolicy, broker: 'Replay Trading' });
+    assert.equal(result.verified, true); assert.equal(result.uncertain, false);
+    assert.equal(result.stopLoss, side === 'buy' ? 7499.5 : 8000.5);
+  }
+  assert.equal(f.calls.length, 2);
+});
 
 test('paused Replay uses its current native order store despite stale facade cache', async () => {
   const f = fixture({ ...replayOptions, staleReplayCache: true });
@@ -357,13 +406,15 @@ test('launcher times out without guessing a hidden destination', async () => {
 });
 
 
-function multiChartCaptureFixture() {
+function multiChartCaptureFixture(options = {}) {
   const listeners = new Map();
   const chart = (id, symbol, left, base) => {
-    const series = { symbol: () => symbol, firstValue: () => 1, priceScale: () => ({ coordinateToPrice: y => base + y }) };
+    const series = { symbol: () => symbol, firstValue: () => 1, priceScale: () => ({ coordinateToPrice: y => base + y }),
+      bars: () => ({ valueAt: index => options.bars?.[id]?.[index] ?? null }),
+      symbolInfo: () => ({ minmov: options.minmov ?? 25, pricescale: options.pricescale ?? 100 }) };
     const pane = { state: () => ({ dataSources: () => [series] }), height: () => 500,
       canvasElement: () => ({ getBoundingClientRect: () => ({ left, right: left + 400, top: 0, bottom: 500, height: 500 }) }) };
-    return { id: () => id, model: () => ({ mainSeries: () => series }), paneWidgets: () => [pane] };
+    return { id: () => id, model: () => ({ mainSeries: () => series, timeScale: () => ({ width: () => options.timeWidth || 400, coordinateToIndex: x => Math.round(x / 10) }) }), paneWidgets: () => [pane] };
   };
   const charts = [chart('left', 'MNQ', 0, 20000), chart('right', 'MES', 500, 6000)];
   const document = { body: {}, getElementById: () => null, hasFocus: () => true, visibilityState: 'visible', activeElement: null,
@@ -374,7 +425,13 @@ function multiChartCaptureFixture() {
     _tradingService: { trading: () => trading } } };
   const install = vm.runInNewContext(`(${installKeys.toString()})`, { window, document, Date, crypto: { randomUUID: () => 'hover' } });
   install('connected', [4, 3, 2, 1], 'owner', 'Paper Trading');
-  return { capture: (x, y) => { listeners.get('pointermove')({ isTrusted: true, clientX: x, clientY: y }); return window.__tvOrderButtons.capture(); } };
+  const move = (x, y) => listeners.get('pointermove')({ isTrusted: true, clientX: x, clientY: y });
+  return { capture: (x, y, side, type) => { move(x, y); return window.__tvOrderButtons.capture(true, side, type); },
+    press: (x, y, code, ctrlKey = false, shiftKey = false) => {
+      move(x, y);
+      listeners.get('keydown')({ code, isTrusted: true, ctrlKey, shiftKey, preventDefault() {}, stopImmediatePropagation() {} });
+      return window.__tvOrderButtons.drain().find(item => item.request)?.request;
+    } };
 }
 test('cursor capture chooses the hovered chart, symbol and price scale without clicking it', () => {
   const f = multiChartCaptureFixture();
@@ -386,6 +443,47 @@ test('cursor capture chooses the hovered chart, symbol and price scale without c
   assert.equal(left.chartSymbol, 'MNQ');
   assert.equal(left.price, 20200);
   assert.throws(() => f.capture(450, 100), /cursor over/);
+});
+
+test('highlighted candle prices all four shortcuts two ticks beyond its high or low, regardless of pointer Y', () => {
+  const f = multiChartCaptureFixture({ bars: { right: { 10: [1700000000, 7500, 7502, 7498, 7501] } } });
+  const rules = [['F13', 'buy', 'limit', 7497.5], ['F14', 'buy', 'stop', 7502.5], ['F15', 'sell', 'limit', 7502.5], ['F16', 'sell', 'stop', 7497.5]];
+  for (const [code, side, type, price] of rules) for (const [ctrl, shift, quantity] of [[false, false, 4], [false, true, 3], [true, false, 2], [true, true, 1]]) {
+    const r = f.press(600, 100, code, ctrl, shift);
+    assert.ok(r);
+    assert.equal(r.side, side); assert.equal(r.type, type); assert.equal(r.quantity, quantity);
+    assert.equal(r.price, price); assert.equal(r.priceSource, 'candle');
+    assert.equal(r.stopLoss, type === 'stop' ? (side === 'buy' ? 7497.5 : 7502.5) : undefined);
+    assert.equal(r.candle.time, 1700000000); assert.equal(r.chartId, 'right');
+  }
+  assert.equal(f.capture(600, 400, 'buy', 'stop').price, 7502.5);
+});
+
+test('empty chart space uses the cursor price for every order type without reusing a previous candle', () => {
+  const f = multiChartCaptureFixture({ bars: { right: { 10: [1700000000, 7500, 7502, 7498, 7501] } } });
+  f.capture(600, 100, 'buy', 'stop');
+  for (const code of ['F13', 'F14', 'F15', 'F16']) {
+    const r = f.press(700, 123, code);
+    assert.equal(r.price, 6123); assert.equal(r.priceSource, 'crosshair');
+    assert.equal(r.candle, undefined);
+    assert.equal(r.stopLoss, undefined);
+  }
+});
+
+test('candle buffers use the hovered symbol tick size and keep at least two ticks beyond adjusted extremes', () => {
+  const f = multiChartCaptureFixture({ minmov: 1, pricescale: 10, bars: { left: { 10: [1700000000, 100, 100.31, 99.89, 100] } } });
+  assert.equal(f.capture(100, 300, 'buy', 'stop').price, 100.6);
+  assert.equal(f.capture(100, 300, 'sell', 'stop').price, 99.6);
+  const missingTick = multiChartCaptureFixture({ minmov: 0, bars: { right: { 10: [1700000000, 7500, 7502, 7498, 7501] } } });
+  assert.throws(() => missingTick.capture(600, 100, 'buy', 'limit'), /tick size/);
+});
+
+test('candle selection converts pointer X into the hovered pane canvas coordinates', () => {
+  const f = multiChartCaptureFixture({ timeWidth: 800, bars: { right: { 20: [1700000000, 7500, 7502, 7498, 7501] } } });
+  const r = f.capture(600, 100, 'buy', 'stop');
+  assert.equal(r.chartId, 'right');
+  assert.equal(r.price, 7502.5);
+  assert.equal(r.priceSource, 'candle');
 });
 
 

@@ -135,6 +135,19 @@ export async function orderInPage(request, policy) {
   const tick = info.minTick;
   if (!Number.isFinite(tick) || tick <= 0 || info.variableMinTick) throw new Error('Unsupported or missing tick size');
   const price = Number((Math.round(request.price / tick) * tick).toFixed(10));
+  const candleBracket = request.priceSource === 'candle' && request.type === 'stop';
+  let stopLoss;
+  if (candleBracket) {
+    const candle = request.candle;
+    if (!candle || ![candle.time, candle.high, candle.low, candle.tickSize, request.stopLoss].every(Number.isFinite) || candle.high < candle.low || Math.abs(candle.tickSize - tick) > tick * 1e-8) throw new Error('Valid candle and matching tick size required for the protective stop');
+    const high = Number(((Math.ceil(candle.high / tick - 1e-8) + 2) * tick).toFixed(8));
+    const low = Number(((Math.floor(candle.low / tick + 1e-8) - 2) * tick).toFixed(8));
+    stopLoss = request.side === 'buy' ? low : high;
+    const expectedEntry = request.side === 'buy' ? high : low;
+    if (Math.abs(request.price - expectedEntry) > tick * 1e-6 || Math.abs(request.stopLoss - stopLoss) > tick * 1e-6 || (request.side === 'buy' ? stopLoss >= price : stopLoss <= price)) throw new Error('Candle entry or protective stop does not match the two-tick buffer');
+    const flags = broker.metainfo().configFlags;
+    if (flags?.supportOrderBrackets !== true || flags?.supportStopLoss !== true) throw new Error('Connected broker does not support native stop-loss order brackets');
+  } else if (request.stopLoss !== undefined) throw new Error('Stop-loss brackets apply only to candle-based stop entries');
   const quantityInfo = info.qty;
   if (!quantityInfo || !Number.isFinite(quantityInfo.min) || !Number.isFinite(quantityInfo.max) || !Number.isFinite(quantityInfo.step) || quantityInfo.step <= 0 || request.quantity < quantityInfo.min || request.quantity > quantityInfo.max || Math.abs((request.quantity - quantityInfo.min) / quantityInfo.step - Math.round((request.quantity - quantityInfo.min) / quantityInfo.step)) > 1e-8) throw new Error('Quantity is outside broker instrument limits');
   const { bid, ask } = quotes;
@@ -142,14 +155,15 @@ export async function orderInPage(request, policy) {
   const pending = request.type === 'limit' ? (request.side === 'buy' ? price < ask : price > bid) : (request.side === 'buy' ? price > ask : price < bid);
   if (!pending) throw new Error('Price would be marketable or already triggered; choose a pending price');
   const order = { symbol, side: request.side === 'buy' ? 1 : -1, type: request.type === 'limit' ? 1 : 3, qty: request.quantity, duration: { type: 'DAY' }, currentQuotes: { bid, ask }, [request.type === 'limit' ? 'limitPrice' : 'stopPrice']: price };
-  // No parent, OCO group, brackets, cancellation or modification: each press is
-  // an independent new order, regardless of the preceding side or quantity.
+  // The broker owns the attached protection. Never submit a separate unlinked
+  // stop or modify an earlier entry/position to implement this bracket.
+  if (candleBracket) order.stopLoss = stopLoss;
   const prepared = await broker.createInitialPreOrder(order);
-  if (prepared.symbol !== symbol || prepared.qty !== request.quantity || prepared.type !== (request.type === 'limit' ? 1 : 3) || prepared.side !== (request.side === 'buy' ? 1 : -1) || prepared[request.type === 'limit' ? 'limitPrice' : 'stopPrice'] !== price || prepared.parentId != null || prepared.id != null || prepared.isClose || prepared.stopLoss != null || prepared.takeProfit != null || prepared.exitLevels?.length) throw new Error('Broker defaults changed the requested independent order');
+  if (prepared.symbol !== symbol || prepared.qty !== request.quantity || prepared.type !== (request.type === 'limit' ? 1 : 3) || prepared.side !== (request.side === 'buy' ? 1 : -1) || prepared[request.type === 'limit' ? 'limitPrice' : 'stopPrice'] !== price || prepared.parentId != null || prepared.id != null || prepared.isClose || (candleBracket ? prepared.stopLoss !== stopLoss : prepared.stopLoss != null) || prepared.takeProfit != null || prepared.exitLevels?.length) throw new Error('Broker defaults changed the requested order or protective stop');
   assertDestination();
   if (readChartSymbol() !== request.chartSymbol) throw new Error('Chart changed after the key press');
   if (Date.now() - request.capturedAt > 5000) throw new Error('Order preparation took too long; nothing submitted');
-  const common = { mode: policy.mode, broker: original.title, symbol, side: request.side, type: request.type, quantity: request.quantity, price };
+  const common = { mode: policy.mode, broker: original.title, symbol, side: request.side, type: request.type, quantity: request.quantity, price, ...(candleBracket ? { stopLoss } : {}) };
   if (policy.mode === 'dry-run') return { ...common, submitted: false, verified: true, totalMs: performance.now() - started };
   const beforeOrders = await readOrders();
   const beforeIds = new Set(beforeOrders.map(item => String(item.id)));
@@ -212,6 +226,7 @@ export async function orderInPage(request, policy) {
   // Read-back never retries a submission. A missing acknowledgement stops the
   // caller instead of risking a duplicate order.
   const deadline = performance.now() + 3000;
+  let entryWithoutProtection = null;
   try { do {
     assertDestination();
     const items = await readOrders();
@@ -223,10 +238,17 @@ export async function orderInPage(request, policy) {
       if (actual.status === 5) return { ...common, id: String(actual.id), submitted: false, rejected: true, verified: true, uncertain: false, status: actual.status,
         error: actual.message || actual.errorMessage || 'Broker rejected the order', totalMs: performance.now() - started };
       const accepted = actual.status === 6 || actual.status === 2;
+      const protectionVerified = !candleBracket || actual.stopLoss === stopLoss || items.some(child => String(child.parentId) === String(actual.id) && child.symbol === symbol && child.side === -order.side && child.qty === request.quantity && child.type === 3 && child.stopPrice === stopLoss && [3, 6, 2].includes(child.status));
+      if (accepted && verified && !protectionVerified) {
+        entryWithoutProtection = String(actual.id);
+        await new Promise(resolve => setTimeout(resolve, 30));
+        continue;
+      }
       return { ...common, id: String(actual.id), submitted: true, verified: verified && accepted, uncertain: !verified, status: actual.status, ...(accepted ? {} : { error: 'Broker returned order status ' + actual.status }), totalMs: performance.now() - started };
     }
     await new Promise(resolve => setTimeout(resolve, 30));
   } while (performance.now() < deadline); }
   catch (error) { return { ...common, id, submitted: null, uncertain: true, error: 'Submission read-back failed; inspect broker orders before retrying: ' + error.message }; }
+  if (entryWithoutProtection) return { ...common, id: entryWithoutProtection, submitted: true, verified: false, uncertain: true, error: 'Entry acknowledged but its stop-loss protection could not be verified; inspect orders before retrying' };
   return { ...common, id, submitted: id ? true : null, uncertain: true, error: 'Order read-back is pending; inspect broker orders before retrying' };
 }

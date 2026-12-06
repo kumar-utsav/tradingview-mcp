@@ -47,6 +47,17 @@ export async function publishNotes(pack,inputFile,{base=process.env.TRADING_API_
  if(frozen.ledger.grouping==='per_entry'&&registry.capabilities?.replay_entries!==true)throw Error('Entry-aware replay backend unavailable');
  for(const trade of info.trades){if(trade.rr!==positionRR({position_entity_id:trade.drawing?.id,position_rr:trade.position_rr}))throw Error('Missing matched position-tool RR');}
  const payload={capture_kind:'replay_fills',grouping:frozen.ledger.grouping,capture_date:info.date,source_snapshot:sourceSnapshot,...(feeModel?{fee_model:feeModel}:{}),trade_screenshots:await Promise.all(frozen.screenshot_mapping.map(async s=>({source_id:s.source_id,screenshot:{mime_type:'image/png',base64:(await fs.readFile(path.join(pack,s.file))).toString('base64')}})))};
+ if(frozen.ledger.exclusions?.length){
+  const excluded=frozen.ledger.exclusions.map(t=>t.source_id);
+  const sourceLedger=buildReplayLedger(sourceSnapshot,info.date);
+  const sourceEntries=frozen.ledger.grouping==='per_entry'?ledgerByEntry(sourceLedger):sourceLedger;
+  const retained=sourceEntries.trades.filter(t=>!excluded.includes(t.source_id));
+  if(new Set(excluded).size!==excluded.length||sourceEntries.trades.length!==retained.length+excluded.length
+    ||!equal(retained.map(t=>t.source_id),info.ordered.map(t=>t.source_id)))throw Error('Replay exclusion mapping mismatch');
+  payload.excluded_source_ids=excluded;
+  expectedLedger.net_pnl=Math.round(expectedLedger.trades.filter(t=>!excluded.includes(t.source_id))
+    .reduce((net,t)=>net+t.net_pnl,0)*100)/100;
+ }
  const rrPlan=new Map(info.trades.map(original=>{
   const amended=stopAmendment?.trades.find(t=>t.source_id===original.source_id),rrTrade=amended?{...original,stop_evidence:amended.stop_evidence,rr_amended:true}:original;
   const metrics=replayFinalRR(rrTrade,info.trades);
