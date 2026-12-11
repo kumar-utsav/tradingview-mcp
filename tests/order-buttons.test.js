@@ -15,6 +15,11 @@ function fixture(options = {}) {
   const orders = [];
   const calls = [];
   const cancellations = [];
+  const replayTransport = { getAllChartsTradingData: () => options.emptyReportSymbol ? [{ hostId: options.replayHostId || 'right-model', symbol: '', data: { orders } }] : [] };
+  const replayOrders = { _transport: replayTransport, async get() {
+    if (options.emptyReportSymbol) return this._transport.getAllChartsTradingData().filter(r => r.symbol).flatMap(r => r.data.orders.map(o => ({ ...o, symbol: r.symbol })));
+    return orders;
+  } };
   const broker = {
     metainfo: () => ({ id: options.brokerId || 'Paper', title: options.title || 'Paper Trading', configFlags: { supportOrderBrackets: options.supportBrackets !== false, supportStopLoss: options.supportBrackets !== false } }),
     currentAccount: () => options.account || 'demo-account', currentAccountType: () => options.accountType || 'demo', isConnected: () => true,
@@ -23,7 +28,7 @@ function fixture(options = {}) {
     quotesSnapshot: async () => options.quotes || ({ bid: 7614, ask: 7614.5 }),
     createInitialPreOrder: async order => options.addBrackets ? { ...order, stopLoss: 7400 } : options.dropPreparedStop ? { ...order, stopLoss: undefined } : order,
     orders: async () => options.staleReplayCache ? [] : orders,
-    _brokerConnection: { _brokerConnection: { currentAccountApi: () => ({ ordersCapability: { get: async () => orders } }) } },
+    _brokerConnection: { _brokerConnection: { currentAccountApi: () => ({ ordersCapability: replayOrders }) } },
     cancelOrder: async id => {
       cancellations.push(String(id));
       if (options.cancelFails) throw new Error('Cancel connection lost');
@@ -45,7 +50,7 @@ function fixture(options = {}) {
   const trading = { activeBroker: () => broker, isInReplay: () => ({ value: () => !!options.inReplay }), linking: () => ({ value: () => ({ symbol: policy.symbol }) }), getActualSymbol: async symbol => ({ symbol: options.symbolMap?.[symbol] || symbol }) };
   const replay = { isReplayStarted: () => ({ value: () => options.replayStarted !== false }), currentDate: () => ({ value: () => options.replayTime ?? 1700000000 }) };
   const fn = vm.runInNewContext(`(${orderInPage.toString()})`, { window: { TradingViewApi: { _chartWidgetCollection: { getAll: () => options.chartWidgets || [] }, _tradingService: { trading: () => trading }, _replayApi: options.modernReplay ? null : replay, _loadReplayController: async () => ({ controller: { isReplayStarted: replay.isReplayStarted, replayCurrentDate: replay.currentDate } }) } }, performance, Date, setTimeout });
-  return { run: (r, p = policy) => fn(r, p), calls, orders, cancellations, broker };
+  return { run: (r, p = policy) => fn(r, p), calls, orders, cancellations, broker, replayTransport };
 }
 
 test('opposite-side and repeated orders retain each prior order with unique IDs', async () => {
@@ -160,6 +165,22 @@ test('uncertain result blocks subsequent queued submissions', async () => {
 const replayPolicy = { ...policy, mode: 'replay', broker: 'Replay Broker', replaySession: 'replay-session' };
 const replayRequest = overrides => request({ replaySession: 'replay-session', replayTime: 1700000000, ...overrides });
 const replayOptions = { brokerId: 'REPLAYBROKER', title: 'Replay Broker', inReplay: true };
+
+test('two MES panes verify replay brackets when the native report omits its symbol', async () => {
+  const widget = id => ({ id: () => id, model: () => ({ id: () => id + '-model', mainSeries: () => ({ symbol: () => policy.symbol }) }) });
+  const f = fixture({ ...replayOptions, title: 'Replay Trading', emptyReportSymbol: true, chartWidgets: [widget('left'), widget('right')] });
+  const p = { ...replayPolicy, broker: 'Replay Trading', charts: ['left', 'right'].map(id => ({ id, chartSymbol: policy.symbol, symbol: policy.symbol })) };
+  const result = await f.run(replayRequest(candleStop('buy', { chartId: 'right' })), p);
+  assert.equal(result.verified, true); assert.equal(result.uncertain, false);
+  assert.equal(result.stopLoss, 7499.5); assert.equal(f.calls.length, 1);
+  assert.equal(f.replayTransport.getAllChartsTradingData()[0].symbol, '', 'Native report is not rewritten');
+});
+
+test('missing replay symbols are never inferred from an unrelated chart host', async () => {
+  const f = fixture({ ...replayOptions, emptyReportSymbol: true, replayHostId: 'unknown-host', chartWidgets: [] });
+  await assert.rejects(f.run(replayRequest(candleStop()), replayPolicy), /chart|host/i);
+  assert.equal(f.calls.length, 0);
+});
 
 test('modern Replay acknowledges the candle stop bracket through its native order store', async () => {
   const f = fixture({ ...replayOptions, title: 'Replay Trading', modernReplay: true, staleReplayCache: true, childStop: true });

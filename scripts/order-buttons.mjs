@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { ensureOrderConnection, startOrderServiceInBackground } from '../src/core/order-startup.js';
+import { installReplayOrderSymbols } from '../src/core/replay-order-symbols.js';
 import { randomUUID } from 'node:crypto';
 import CDP from 'chrome-remote-interface';
 import { evaluate, evaluateAsync, disconnect, reconnectTo, CDP_HOST, CDP_PORT } from '../src/connection.js';
@@ -252,7 +253,7 @@ export async function serve({ mode, allowLive = false, quantities = [4, 3, 2, 1]
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socketPath, resolve); });
   await chmod(socketPath, 0o600);
   const ownerId = randomUUID();
-  const source = `(${installKeys.toString()})(${JSON.stringify(mode)},${JSON.stringify(quantities)},${JSON.stringify(ownerId)},${JSON.stringify(policy.broker)})`;
+  const source = `(${installKeys.toString()})(${JSON.stringify(mode)},${JSON.stringify(quantities)},${JSON.stringify(ownerId)},${JSON.stringify(policy.broker)});(${installReplayOrderSymbols.toString()})(${JSON.stringify(ownerId)},${JSON.stringify(policy)})`;
   const installed = await c.Page.addScriptToEvaluateOnNewDocument({ source });
   await evaluateOrderPage(c, source);
   // Pull the page outbox instead of relying on Runtime.bindingCalled events:
@@ -263,7 +264,7 @@ export async function serve({ mode, allowLive = false, quantities = [4, 3, 2, 1]
     if (polling || stopping) return;
     polling = true;
     try {
-      const response = await c.Runtime.evaluate({ expression: `(()=>{const keys=window.__tvOrderButtons;return keys?.ownerId===${JSON.stringify(ownerId)}?{installed:true,messages:keys.drain()}:{installed:false}})()`, returnByValue: true });
+      const response = await c.Runtime.evaluate({ expression: `(()=>{const keys=window.__tvOrderButtons,mapping=window.__tvOrderReplaySymbols;const mapped=${JSON.stringify(policy.brokerId)}!=='REPLAYBROKER'||(mapping?.ownerId===${JSON.stringify(ownerId)}&&mapping.isCurrent());return keys?.ownerId===${JSON.stringify(ownerId)}&&mapped?{installed:true,messages:keys.drain()}:{installed:false}})()`, returnByValue: true });
       if (response.exceptionDetails || !response.result?.value) throw new Error('Chart outbox unavailable');
       link.connected = true; link.lastPollAt = Date.now(); link.error = null;
       if (!response.result.value.installed) {
@@ -298,6 +299,7 @@ export async function serve({ mode, allowLive = false, quantities = [4, 3, 2, 1]
     await closeOrderService(server, async () => {
       while (polling) await new Promise(resolve => setTimeout(resolve, 25));
       await evaluateOrderPage(c, `if(window.__tvOrderButtons?.ownerId===${JSON.stringify(ownerId)}){window.__tvOrderButtons.dispose();delete window.__tvOrderButtons}`).catch(() => {});
+      await evaluateOrderPage(c, `if(window.__tvOrderReplaySymbols?.ownerId===${JSON.stringify(ownerId)})window.__tvOrderReplaySymbols.dispose()`).catch(() => {});
       // Let accepted requests finish acknowledgement before disconnecting.
       while (queue.pending) await new Promise(resolve => setTimeout(resolve, 50));
       await c.Page.removeScriptToEvaluateOnNewDocument({ identifier: installed.identifier }).catch(() => {});

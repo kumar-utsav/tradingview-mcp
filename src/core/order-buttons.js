@@ -79,7 +79,34 @@ export async function orderInPage(request, policy) {
   assertDestination();
   // Replay's facade and provider caches lag while paused. Read its native
   // replay transport capability so acknowledgement never needs a bar advance.
-  const readOrders = replayDestination ? () => broker._brokerConnection._brokerConnection.currentAccountApi().ordersCapability.get() : () => broker.orders();
+  const readOrders = replayDestination ? async () => {
+    const native = broker._brokerConnection._brokerConnection.currentAccountApi().ordersCapability;
+    const transport = native._transport;
+    const reports = transport?.getAllChartsTradingData?.();
+    if (!reports?.some(report => !report.symbol)) return native.get();
+    // Some multi-pane Replay reports have an empty symbol. Resolve only from
+    // their exact chart-model host and the startup-pinned contract. Keep the
+    // broker's native order/bracket conversion and original report unchanged.
+    const widgets = window.TradingViewApi._chartWidgetCollection?.getAll?.() || [];
+    const corrected = await Promise.all(reports.map(async report => {
+      if (report.symbol) return report;
+      const chart = widgets.find(w => String(w.model().id()) === String(report.hostId));
+      if (!chart) throw new Error('Replay order report has an unknown chart host; restart the order service');
+      const chartSymbol = chart.model().mainSeries().symbol();
+      const pinned = policy.charts?.length
+        ? policy.charts.find(item => item.id === String(chart.id()) && item.chartSymbol === chartSymbol)
+        : chartSymbol === request.chartSymbol ? { symbol: policy.symbol } : null;
+      if (!pinned) throw new Error('Replay order report chart was not registered at startup');
+      const resolved = await trading.getActualSymbol(chartSymbol);
+      if (resolved.symbol !== pinned.symbol) throw new Error('Replay order report contract changed; restart the order service');
+      return { ...report, symbol: resolved.symbol };
+    }));
+    const readTransport = Object.create(transport);
+    Object.defineProperty(readTransport, 'getAllChartsTradingData', { value: () => corrected });
+    const reader = Object.create(native);
+    Object.defineProperty(reader, '_transport', { value: readTransport });
+    return reader.get();
+  } : () => broker.orders();
   if (request.action === 'cancel-all') {
     const common = { action: 'cancel-all', mode: policy.mode, broker: original.title };
     const pending = order => [3, 4, 6].includes(order.status);

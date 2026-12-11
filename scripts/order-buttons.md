@@ -96,6 +96,12 @@ to TradingView unless its profile is configured that way.
   blocks further requests: inspect broker orders before restarting, never blindly retry.
 - Replay uses historical broker quotes and its own order store. It does not advance
   bars or autoplay. A changed session or rewind rejects queued requests.
+- The helper also repairs blank-symbol Replay reports for startup-pinned chart
+  hosts. TradingView's normal order feed uses this mapping, keeping entry and
+  stop-loss drag edits in sync with the broker. The adapter changes only missing
+  symbol metadata, preserves native prices/IDs/quantities, and restores the
+  original feed when the helper stops. Unknown hosts or changed symbols are
+  never guessed.
 - No custom chart banners are shown. Details and errors appear in the terminal.
 
 ## CLI
