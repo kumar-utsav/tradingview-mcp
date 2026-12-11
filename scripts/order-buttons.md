@@ -8,19 +8,26 @@ Real Webull/TradeStation order acceptance and execution remain unverified.
 
 ## Start
 
-1. Run TradingView Desktop with local CDP enabled (default port 9222).
+1. If TradingView is closed, the launcher opens it with local CDP enabled (port
+   9222). If it is already running without CDP, quit it with Cmd+Q when safe and
+   run the launcher again. Never use the old debug shell script to repair a live
+   session: it force-closes TradingView.
 2. Connect the intended broker and account on the intended chart tab. For Replay,
    start the desired replay session first.
 3. Double-click [Start TradingView Order Buttons.command](<Start TradingView Order Buttons.command>).
    If asked, bring the intended TradingView chart to the front; the launcher
    waits up to 30 seconds when Terminal has hidden the app. It never guesses a
-   hidden destination. Keep its terminal open. It prints the broker, account type, contract, and readiness.
+   hidden destination. It prints the broker, account type, contract, and readiness.
+   After readiness, the service runs independently of Terminal; closing the
+   launcher window no longer stops the shortcuts.
 4. Focus that chart, move the vertical crosshair over the desired candle (or into
    empty chart space to select a price), and press a shortcut.
 
 The launcher finds Node.js on PATH or under `~/.nvm/versions/node/`; set
 `TV_ORDER_NODE` to override the executable. No login/reboot autostart is installed.
-Stop with Control+C in its terminal. Starting another service automatically stops
+Stop the background service with `node scripts/order-buttons.mjs stop`.
+`serve` remains the foreground/debug option and stops with Control+C.
+Starting another service automatically stops
 the previous one, waits for outstanding acknowledgements, and replaces its handlers.
 It does not cancel or modify existing broker orders.
 
@@ -95,7 +102,9 @@ to TradingView unless its profile is configured that way.
 
 ```sh
 node scripts/order-buttons.mjs serve --connected
+node scripts/order-buttons.mjs start --connected
 node scripts/order-buttons.mjs status
+node scripts/order-buttons.mjs stop
 node scripts/order-buttons.mjs serve --connected --sizes 10,7,3,1
 ```
 

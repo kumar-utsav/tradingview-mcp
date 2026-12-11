@@ -18,4 +18,4 @@ if (( $# == 0 )); then
   set -- --connected
 fi
 print 'TradingView order shortcuts: orders go to the connected account. Live accounts use real money.'
-exec "$task_node" "$task_root/scripts/order-buttons.mjs" serve "$@"
+exec "$task_node" "$task_root/scripts/order-buttons.mjs" start "$@"

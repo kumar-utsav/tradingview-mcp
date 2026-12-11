@@ -3,7 +3,8 @@ import net from 'node:net';
 import { chmod, lstat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import { ensureOrderConnection, startOrderServiceInBackground } from '../src/core/order-startup.js';
 import { randomUUID } from 'node:crypto';
 import CDP from 'chrome-remote-interface';
 import { evaluate, evaluateAsync, disconnect, reconnectTo, CDP_HOST, CDP_PORT } from '../src/connection.js';
@@ -287,6 +288,7 @@ export async function serve({ mode, allowLive = false, quantities = [4, 3, 2, 1]
   const pollTimer = setInterval(() => { void poll(); }, 25);
   await poll();
   console.log(JSON.stringify({ ready: true, mode, broker: policy.broker, accountType: policy.accountType, symbol: policy.symbol, socket: socketPath }));
+  process.send?.({ type: 'order-buttons-ready', ready: true, pid: process.pid, broker: policy.broker, accountType: policy.accountType, symbol: policy.symbol });
   let shutdownStarted = false;
   const shutdown = async () => {
     if (shutdownStarted) return;
@@ -331,11 +333,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const args = process.argv.slice(2);
     if (args[0] === 'status') console.log(JSON.stringify(await send({ action: 'status' }), null, 2));
-    else if (args[0] === 'serve') {
+    else if (args[0] === 'stop') console.log(JSON.stringify(await send({ action: 'stop' })));
+    else if (args[0] === 'serve' || args[0] === 'start') {
       const modes = ['--connected', '--paper', '--replay', '--live-webull', '--dry-run-webull', '--demo-tradestation', '--live-tradestation', '--dry-run-tradestation'].filter(flag => args.includes(flag));
       if (modes.length !== 1) throw new Error('Select exactly one execution mode');
       const sizeIndex = args.indexOf('--sizes');
       if (args.includes('--target') && (!args[args.indexOf('--target') + 1] || args[args.indexOf('--target') + 1].startsWith('--'))) throw new Error('--target requires a chart target ID');
+      const connection = await ensureOrderConnection();
+      if (connection.launched) console.log('Opened TradingView with the local shortcut connection. Connect the intended account and bring its chart to the front.');
+      if (args[0] === 'start') {
+        console.log('Starting shortcuts in the background. Bring the intended connected TradingView chart to the front.');
+        console.log(JSON.stringify(await startOrderServiceInBackground(fileURLToPath(import.meta.url), args.slice(1))));
+        console.log('Shortcuts are ready. Closing this Terminal window will not stop them.');
+        process.exit(0);
+      }
       await serve({ executionBroker: modes[0].endsWith('-tradestation') ? 'TradeStation' : 'Webull', mode: modes[0] === '--connected' ? 'connected' : modes[0] === '--replay' ? 'replay' : modes[0] === '--paper' ? 'paper' : modes[0] === '--demo-tradestation' ? 'broker-demo' : modes[0].startsWith('--live-') ? 'live' : 'dry-run', allowLive: args.includes('--enable-live-orders'), quantities: sizeIndex < 0 ? [4, 3, 2, 1] : (args[sizeIndex + 1] || '').split(',').map(Number), targetId: args.includes('--target') ? args[args.indexOf('--target') + 1] : null });
     }
     else if (args[0] === 'order') {
@@ -349,6 +360,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.log(JSON.stringify(result, null, 2));
       if (result.error) process.exitCode = 1;
       await disconnect();
-    } else throw new Error('Use serve --connected | status | order buy|sell limit|stop quantity [--price PRICE]');
-  } catch (error) { console.error(error.message); await disconnect(); process.exitCode = 1; }
+    } else throw new Error('Use start --connected | serve --connected | status | stop | order buy|sell limit|stop quantity [--price PRICE]');
+  } catch (error) { process.send?.({ type: 'order-buttons-error', error: error.message }); console.error(error.message); await disconnect(); process.exitCode = 1; }
 }
