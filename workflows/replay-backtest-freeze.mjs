@@ -85,6 +85,8 @@ export async function freezeReplayDay(date,directory,{deps={},grouping='per_entr
   if(!ledger.trades.length)throw Error('No replay trades entered on requested Pacific date');
   if(ledger.trades.some(t=>t.status!=='closed'))throw Error('Open replay position retained in recovery; completed-trade capture requires a flat position');
   if(!automaticPositions)ledger.trades=mapReplayDrawings(ledger,evidence);
+  const candleSeconds=Number(evidence.identity.resolution)*60;
+  if(!Number.isSafeInteger(candleSeconds)||candleSeconds<=0)throw Error('Minute chart resolution required for replay capture');
   for(const t of ledger.trades){
     t.tick_capture=capturedTicks(t.matched_lots,ledger.instrument.tick_size);
     if(!automaticPositions){
@@ -94,7 +96,8 @@ export async function freezeReplayDay(date,directory,{deps={},grouping='per_entr
     }
     const from=evidence.identity.visible_range.from*1000,to=evidence.identity.visible_range.to*1000;
     if(t.entry_time<from||t.exit_time>to)throw Error('Full trade is outside the visible chart; recovery retained, no successful capture sealed');
-    if(!evidence.bars.some(b=>b[0]===Math.floor(t.entry_time/60000)*60))throw Error('Entry candle not loaded');
+    const entryCandle=Math.floor(t.entry_time/1000/candleSeconds)*candleSeconds;
+    if(!evidence.bars.some(b=>b[0]===entryCandle))throw Error('Entry candle not loaded');
   }
   const generated=[];
   const identity=json(evidence.identity),reportIdentity=json(snapshot);

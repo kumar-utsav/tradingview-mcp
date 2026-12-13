@@ -136,11 +136,14 @@ test('notes publication saves native RR and fails when backend does not retain i
  }
 });
 
-test('default replay capture generates one journal-style tool per opening fill without manual drawings',async t=>{
+test('default replay capture maps each opening fill to its two-minute candle and generates its own tool',async t=>{
  const {captureReplayAnnotations}=await import('./replay-backtest-freeze.mjs');
  const f=await setup(t);f.evidence.drawings=[];
- const fills=f.snapshot.report.filledOrders,from=Math.floor(fills[0].utm/60000)*60,to=Math.floor(fills.at(-1).utm/60000)*60;
- f.evidence.bars=[];for(let time=from-120;time<=to;time+=60)f.evidence.bars.push([time,7730,7750,7700,7730,1]);
+ f.snapshot.resolution=f.evidence.identity.resolution='2';
+ const fills=f.snapshot.report.filledOrders;
+ const candleTime=timestamp=>Math.floor(timestamp/120000)*120;
+ const from=candleTime(fills[0].utm),to=candleTime(fills.at(-1).utm);
+ f.evidence.bars=[];for(let time=from-120;time<=to;time+=120)f.evidence.bars.push([time,7730,7750,7700,7730,1]);
  const plans=[];
  f.deps.captureAnnotations=(ledger,evidence,directory)=>captureReplayAnnotations(ledger,evidence,directory,{render:async plan=>{
   plans.push(plan);
@@ -156,7 +159,8 @@ test('default replay capture generates one journal-style tool per opening fill w
  for(const [i,trade] of frozen.ledger.trades.entries()){
   assert.equal(trade.drawing.match_basis,'generated_from_replay_fills');assert.equal(trade.rr,1.25);
   assert.equal(plans[i].start.price,trade.transactions[0].price);
-  assert.equal(plans[i].end.time,Math.floor(trade.exit_time/60000)*60);
+  assert.equal(plans[i].start.time,candleTime(trade.entry_time));
+  assert.equal(plans[i].end.time,candleTime(trade.exit_time));
   const exits=trade.transactions.filter(f=>f.side!==trade.transactions[0].side);
   if(trade.outcome==='Win')assert.equal(plans[i].end.price,trade.direction==='long'?Math.max(...exits.map(f=>f.price)):Math.min(...exits.map(f=>f.price)));
   assert.equal(plans[i].stop_price,trade.direction==='long'?7699.5:7750.5);
