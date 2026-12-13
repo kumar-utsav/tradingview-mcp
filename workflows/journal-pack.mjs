@@ -1,7 +1,8 @@
 import {journalEntryMetrics} from '../src/core/journal-rr-metrics.js';
 import {retestStop} from '../src/core/retest-stop.js';
 import {finalRR,bestExit} from '../src/core/final-rr.js';
-import {isFuturesJournal,journalTargetExit} from './journal-instrument.mjs';
+import {isFuturesJournal,journalChartSymbol,journalTargetExit} from './journal-instrument.mjs';
+import {validateMarkSnapshot} from '../src/core/replay-markings.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -59,6 +60,9 @@ export async function createPack(config,outputDir) {
     const trade=snapshot.trades.find(x=>x.id===row.id),c=row.chart_context;
     if(row.chart_reviewed!==true||!c||isoDate(c.date)!==date||symbol(c.ticker)!==symbol(trade.ticker)||Number(c.time_frame)!==Number(trade.time_frame)||c.entry_candle!==trade.entry_candle)throw Error(`Reviewed chart identity required: ${row.id}`);
     validateChartAnnotations(row,trade);
+    if(config.trade_chart_only||row.chart_annotations.replay_markings){
+      validateMarkSnapshot(row.chart_annotations.replay_markings,journalChartSymbol(trade.ticker));
+    }
     if(row.chart_annotations.commentary_free!==true)throw Error(`Visually verify commentary-free PNG: ${row.id}`);
     if(row.rr!==positionRR(row.chart_annotations)||!row.rr_evidence?.trim())throw Error(`Native RR evidence required: ${row.id}`);
   }

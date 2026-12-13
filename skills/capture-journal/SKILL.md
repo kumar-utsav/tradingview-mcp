@@ -1,6 +1,6 @@
 ---
 name: capture-journal
-description: Capture one chart per imported journal trade with native tool RR, release TradingView, collect concise notes, select supported existing checklist items, then save and verify. Use for capture journal, capture journal day, batches and pending continuations.
+description: Capture one chart per imported journal trade with native tool RR and replayable levels and zones, release TradingView, collect concise notes, select supported existing checklist items, then save and verify. Use for capture journal, capture journal day, batches and pending continuations.
 ---
 
 # Capture Journal
@@ -109,7 +109,9 @@ do not apply the option/underlying stop rule to futures.
 1. Run `capture-notes.mjs` notes-only readiness check before chart access. Freeze
    imported day/ID selection and immutable fill facts. Capture one whole-trade chart,
    all fill callouts, native receipts and frozen entry/exit RR evidence. Visually inspect
-   every PNG; correct unclear captures before release.
+   every PNG and correct unclear captures before release. Before adding trade
+   annotations, snapshot the visible levels and zones the user drew on each
+   trade's chart. An empty snapshot records a chart with no supported markings.
 2. Remove only generated annotations, restore/verify original chart/drawings,
    and disconnect. Seal with `journal-pack.mjs create-notes`, including the
    accepted whole-trade review with `trade_chart_only:true`. Give fixed trade ordinals and immutable entry/exit metric mappings and say
@@ -119,7 +121,10 @@ do not apply the option/underlying stop rule to futures.
    facts and tags, and independently reads back each result. Retain the scoped
    checklist plan outside the pack before publishing (the publisher deletes a
    verified pack), then save and verify checklist-only selections as described
-   in the maintained workflow. Never access or restore TradingView after release.
+   in the maintained workflow. The publisher saves and verifies the sealed
+   drawing snapshots in the local replay archive before pack cleanup.
+   **Replay trade** restores the drawings from that archive.
+   Never access or restore TradingView after release.
    Failed saves remain resumable.
 
 Existing pending packs keep their sealed evidence; explicit notes-only completion

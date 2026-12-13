@@ -75,6 +75,14 @@ requests replace only this helper's drawings for that chart/symbol; user drawing
 are preserved. The in-page ID registry survives helper restarts. Missing or
 invalid execution fills produce an error rather than fabricated annotations.
 
+When capture saved manual chart markings for the trade, Replay trade also
+restores those levels and zones from the Git-ignored `replay-markings/`
+directory in this checkout. The journal publisher verifies that archive
+before removing the capture pack. Replay reuses matching user drawings and
+removes only its own temporary copies when the next trade is opened for the
+same chart and symbol. Older trades without a snapshot still replay with
+their saved fills and position tool.
+
 ## Validation
 
 Server tests: `node --test backend/tests/tradingviewReplay.test.js` in the

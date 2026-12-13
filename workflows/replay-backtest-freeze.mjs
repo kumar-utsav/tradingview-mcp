@@ -1,3 +1,4 @@
+import {selectMarks} from '../src/core/replay-markings.js';
 import {replayFinalRR} from '../src/core/final-rr.js';
 import {planAnnotation,renderTrade} from './journal-annotate.mjs';
 import {annotateFuturesFills,cleanupFuturesFills} from './futures-fill-annotations.mjs';
@@ -130,7 +131,7 @@ export async function freezeReplayDay(date,directory,{deps={},grouping='per_entr
   for(let i=0;i<images.length;i++)await write(path.join(directory,`position-${i+1}.png`),Buffer.from(images[i].screenshot.base64,'base64'));
   for(const trade of ledger.trades)trade.rr_metrics=replayFinalRR(trade,ledger.trades);
   const frozen={version:1,capture_kind:'replay_fills',...(notesOnly?{notes_only:true}:{questionnaire_version:1}),idempotency_key:randomUUID(),frozen_at:new Date().toISOString(),
-    ledger,evidence:{...evidence,graphics},screenshot_mapping:images.map((im,i)=>({source_id:im.source_id,file:`position-${i+1}.png`}))};
+    ledger,replay_markings:{symbol:ledger.symbol,marks:selectMarks(evidence.drawings)},evidence:{...evidence,graphics},screenshot_mapping:images.map((im,i)=>({source_id:im.source_id,file:`position-${i+1}.png`}))};
   if(notesOnly && readiness.capabilities?.modeled_replay_fees===true && /^(MES|MNQ)(1!|[FGHJKMNQUVXZ]\d{1,4})?$/.test(ledger.symbol.split(':').pop()))
     frozen.fee_model={id:REPLAY_FEE_MODEL,request_id:frozen.idempotency_key,applied_at:frozen.frozen_at};
   await write(path.join(directory,'frozen.json'),json(frozen));

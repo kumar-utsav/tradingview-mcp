@@ -1,3 +1,4 @@
+import {snapshotExpression,validateMarkSnapshot} from '../src/core/replay-markings.js';
 import {retestStop} from '../src/core/retest-stop.js';
 import {isFuturesJournal, journalChartSymbol, journalTargetExit} from './journal-instrument.mjs';
 import fs from 'node:fs/promises';
@@ -394,6 +395,7 @@ export function prefillReview(snapshot, outputDir, annotated, skipped, snapshotP
   draft.trades=draft.trades.filter(row=>completed.has(row.id)).map(row=>{
     const result=completed.get(row.id),a=row.chart_annotations;
     Object.assign(a,{
+      replay_markings:result.replay_markings,
       position_entity_id:result.position_entity_id,
       position_policy:result.position_policy,exit_band:result.exit_band,final_exit_price:result.final_exit_price,
       position_target_rule:result.exit_band==='target'?(result.position_policy==='farthest_exit_v2'?'farthest_exit_fill':'final_exit_fill'):a.position_target_rule,
@@ -470,7 +472,9 @@ export async function annotateSnapshot(snapshotPath, { outputDir=path.dirname(pa
         const instrument=await evaluate(`(()=>{var i=${CHART}._chartWidget.model().mainSeries().symbolInfo();return {type:i.type,tick_size:i.minmov/i.pricescale};})()`);
         if(isFuturesJournal(trade)&&instrument.type!=='futures')throw Error('Futures chart metadata required');
         const plan=planAnnotation({...trade,instrument},candles,resolutions[0]);
-        annotated.push(await renderTrade(plan,outputDir,seenImages));
+        const replay_markings=await evaluate(snapshotExpression(CHART));
+        validateMarkSnapshot(replay_markings,symbol);
+        annotated.push({...await renderTrade(plan,outputDir,seenImages),replay_markings});
       } catch(error) {
         skipped.push({id:trade.id,reason:error.message});
         if (error.captureUnsafe) {

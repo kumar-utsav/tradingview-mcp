@@ -20,7 +20,7 @@ test('full annotation history extends to later exits without changing the reques
   assert.equal(window.end, first + 58 * 60000);
   assert.ok(window.end > plan.targetTime);
   assert.deepEqual(plan, before);
-  const bars = Array.from({ length: 30 }, (_, i) => ({ time: first / 1000 + i * 120, open: 7687, high: 7690, low: 7675, close: 7680 }));
+  const bars = Array.from({ length: 31 }, (_, i) => ({ time: first / 1000 + (i - 1) * 120, open: 7687, high: i === 0 ? 7692.25 : 7690, low: 7675, close: 7680 }));
   const drawing = planAnnotation(plan.annotation.trade, bars, '2');
   assert.equal(drawing.end.time, window.last / 1000);
   assert.equal(drawing.end.price, 7676.75);

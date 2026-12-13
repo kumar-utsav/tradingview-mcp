@@ -1,4 +1,5 @@
-// Journal continuation uses sealed files and server APIs only. No chart imports.
+// Journal continuation uses sealed files and server APIs only. No chart connection.
+import {markingEntryDate,saveMarks} from '../src/core/replay-markings.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -52,7 +53,7 @@ export async function saveTradeRR(pack,api){
  }
  return saved;
 }
-export async function publishJournalNotes(pack,inputPath,{base=process.env.TRADING_API_URL||'http://100.125.89.9:5555',request=fetch,services={}}={}) {
+export async function publishJournalNotes(pack,inputPath,{base=process.env.TRADING_API_URL||'http://100.125.89.9:5555',request=fetch,services={},markingsDir}={}) {
  pack=path.resolve(pack);const state=await load(path.join(pack,'stage.json')),input=await load(inputPath);
  if(!state.tradingview_released||input.date!==state.date||input.user_finished!==true)throw Error('Released pack, matching date and explicit finish instruction required');
  if(state.questionnaire_version===1&&input.notes_only_override!==true)throw Error('Existing structured pack requires an explicit notes-only instruction');
@@ -94,7 +95,15 @@ export async function publishJournalNotes(pack,inputPath,{base=process.env.TRADI
   }
   const daily=dated(await api('/journal/daily-notes'));
   if(String(daily?.notes||'')!==expectedDaily||!equal(daily?.external_resources||[],dailyBefore?.external_resources||[]))throw Error('Daily note/resource read-back mismatch');
-  const complete={status:'complete',date:state.date,tradingview_used:false,trades:result.reviewed,entry_captures:entryCaptures,trade_rr:tradeRR,verification:{charts:true,native_rr:true,notes:true,daily_notes:true,imported_financial_fields_preserved:true,existing_tags_preserved:true},questionnaire:false,checklist_analysis:false};
+  const replayMarkings=[];
+  for(const row of review.trades){
+   const snapshot=row.chart_annotations?.replay_markings;
+   if(!snapshot)continue; // Older sealed packs predate chart marking capture.
+   const trade=fresh.trades.find(trade=>trade.id===row.id);
+   const count=await saveMarks('journal',row.id,markingEntryDate(trade),snapshot,markingsDir);
+   replayMarkings.push({trade_id:row.id,count,verified:true});
+  }
+  const complete={status:'complete',date:state.date,tradingview_used:false,trades:result.reviewed,entry_captures:entryCaptures,trade_rr:tradeRR,replay_markings:replayMarkings,verification:{charts:true,native_rr:true,notes:true,daily_notes:true,imported_financial_fields_preserved:true,existing_tags_preserved:true},questionnaire:false,checklist_analysis:false};
   await fs.writeFile(path.join(pack,'notes-only-complete.json'),JSON.stringify(complete,null,2));
   await cleanupCompletedPack(pack);
   return complete;

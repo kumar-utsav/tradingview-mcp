@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {createPack,resumePack,parseNotes} from './journal-pack.mjs';
 import {reviewTemplate} from './journal-capture.mjs';
+import {loadMarks} from '../src/core/replay-markings.js';
 
 const image=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=','base64');
 const date='2026-10-06',start=Date.parse(`${date}T13:46:00Z`)/1000;
@@ -95,7 +96,10 @@ test('structured review metadata does not invalidate an otherwise unchanged capt
 
 test('notes-only journal pack saves supplied summaries, entry captures and daily notes without any checklist calls',async t=>{
  const {publishJournalNotes}=await import('./journal-notes.mjs');const {journalEntries}=await import('./journal-entries.mjs');
- const f=await fixture(t);f.config.notes_only=true;await createPack(f.config,f.pack);
+ const f=await fixture(t);f.config.notes_only=true;
+ const marks=[{name:'rectangle',points:[{time:start,price:99.75},{time:start+60,price:100}],properties:{extendRight:true}}];
+ f.review.trades[0].chart_annotations.replay_markings={symbol:'AMEX:SPY',marks};await write(f.config.review_path,f.review);
+ await createPack(f.config,f.pack);
  const state=JSON.parse(await fs.readFile(path.join(f.pack,'stage.json')));assert.equal(state.notes_only,true);assert.equal(state.entry_ordered.length,1);await assert.rejects(fs.stat(path.join(f.pack,'review-input.json')),/ENOENT/);
  const inputPath=path.join(f.pack,'notes-input.json'),input={date,user_finished:true,raw_dictation:'My exact source dictation.',trades:[{number:1,trade_id:2938,text:'- Waited for the retest.\n- Exited at the next zone.'}],daily:'- Followed the planned entry.'};await write(inputPath,input);
  const row=structuredClone(f.snapshot.trades[0]);let chart=null,entriesSaved=null,daily={date,notes:'<p>Existing day note</p>',external_resources:[{url:'https://example.com/existing'}]};const calls=[];
@@ -112,8 +116,17 @@ test('notes-only journal pack saves supplied summaries, entry captures and daily
   else throw Error('Unexpected API call: '+route);
   return {ok:true,json:async()=>structuredClone(result)};
  };
- const first=await publishJournalNotes(f.pack,inputPath,{base:'http://fixture',request});assert.equal(first.status,'complete');assert.equal(first.entry_captures[0].entry_count,1);assert.equal(row.rr,2);assert.equal(row.profit_loss,20);assert.deepEqual(row.transactions,f.snapshot.trades[0].transactions);assert.deepEqual(row.tags,['old']);assert(row.notes.startsWith('<p>Original</p>'));assert(row.notes.includes('<ul>'));assert(daily.notes.startsWith('<p>Existing day note</p>'));assert.deepEqual(daily.external_resources,[{url:'https://example.com/existing'}]);assert(calls.every(([route])=>!route.includes('capture-review')&&!route.startsWith('/tags')));
- const oldNotes=row.notes;await publishJournalNotes(f.pack,inputPath,{base:'http://fixture',request});assert.equal(row.notes,oldNotes);
+ const markingsDir=path.join(f.dir,'replay-markings');
+ const options={base:'http://fixture',request,markingsDir};
+ await fs.writeFile(markingsDir,'simulate an unavailable archive');
+ await assert.rejects(publishJournalNotes(f.pack,inputPath,options),/EEXIST/);
+ await assert.rejects(fs.stat(path.join(f.pack,'notes-only-complete.json')),/ENOENT/);
+ await fs.unlink(markingsDir);
+ const first=await publishJournalNotes(f.pack,inputPath,options);assert.equal(first.status,'complete');assert.equal(first.entry_captures[0].entry_count,1);assert.equal(row.rr,2);assert.equal(row.profit_loss,20);assert.deepEqual(row.transactions,f.snapshot.trades[0].transactions);assert.deepEqual(row.tags,['old']);assert(row.notes.startsWith('<p>Original</p>'));assert(row.notes.includes('<ul>'));assert(daily.notes.startsWith('<p>Existing day note</p>'));assert.deepEqual(daily.external_resources,[{url:'https://example.com/existing'}]);assert(calls.every(([route])=>!route.includes('capture-review')&&!route.startsWith('/tags')));
+ assert.deepEqual(first.replay_markings,[{trade_id:row.id,count:1,verified:true}]);
+ // Replay only needs the archive and the trade's saved fills after pack cleanup.
+ assert.deepEqual(await loadMarks({symbol:'AMEX:SPY',annotation:{source:'journal',tradeId:row.id,trade:row}},markingsDir),marks);
+ assert.equal(row.notes.match(/Waited for the retest/g).length,1);
 });
 
 test('multi-entry pack seals separate journal tools, allocated fills and native RR; missing entry notes do not seal an input',async t=>{
@@ -133,7 +146,11 @@ test('multi-entry pack seals separate journal tools, allocated fills and native 
 });
 
 test('trade-chart-only journal packs omit entry screenshots and entry save requests',async t=>{
- const f=await fixture(t);await createPack({...f.config,notes_only:true,trade_chart_only:true},f.pack);
+ const f=await fixture(t);
+ const config={...f.config,notes_only:true,trade_chart_only:true};
+ await assert.rejects(createPack(config,f.pack),/Chart marking snapshot required/);
+ f.review.trades[0].chart_annotations.replay_markings={symbol:'AMEX:SPY',marks:[]};await write(f.config.review_path,f.review);
+ await createPack(config,f.pack);
  const state=JSON.parse(await fs.readFile(path.join(f.pack,'stage.json')));
  assert.equal(state.trade_chart_only,true);assert.equal(state.entry_ordered,undefined);
  assert.deepEqual((await fs.readdir(f.pack)).filter(f=>f.endsWith('.png')),['trade-2938.png']);
@@ -145,6 +162,7 @@ test('new whole-trade pack seals all entry/exit RR without extra screenshots or 
  const {retestStop}=await import('../src/core/retest-stop.js');const {saveTradeRR}=await import('./journal-notes.mjs');
  const f=await fixture(t),parent=f.snapshot.trades[0];parent.quantity=2;parent.transactions.splice(1,0,{side:'BUY',quantity:1,price:1.1,filledTime:`${date}T13:48:07Z`});parent.transactions.at(-1).quantity=2;
  const old=f.review.trades[0],row=reviewTemplate(f.snapshot,f.dir).trades[0];Object.assign(row,{chart_reviewed:true,rr:old.rr,rr_evidence:old.rr_evidence});row.chart_annotations={...old.chart_annotations,transaction_markers:row.chart_annotations.transaction_markers};row.chart_annotations.transaction_markers.forEach((m,i)=>m.entity_id='fill-'+i);
+ row.chart_annotations.replay_markings={symbol:'AMEX:SPY',marks:[]};
  f.evidence.sources[0].bars.unshift({time:start-60,open:99.7,high:100,low:99.5,close:99.9,volume:10});
  const stop=retestStop({entryPrice:100,entryCandleTime:start,resolution:1,tickSize:.01,direction:'long',bars:f.evidence.sources[0].bars});Object.assign(row.chart_annotations,{stop_evidence:stop,stop_distance:stop.stop_distance,position_stop_price:stop.stop_price,position_tick_size:.01,final_exit_price:1.2});f.review.trades=[row];
  await write(f.config.snapshot_path,f.snapshot);await write(f.config.review_path,f.review);await write(f.config.evidence_path,f.evidence);

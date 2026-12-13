@@ -1619,7 +1619,8 @@ export function frozenChartEvidenceExpression(date, identityOnly = false, includ
       return ${includeCommentary ? 'true' : 'false'} || !/text|note|callout|balloon/i.test(meta.name);
     }).map(function(meta) {
       var shape = chart.getShapeById(meta.id);
-      return {id:String(meta.id), name:meta.name,
+      const owned=window.__tradeReplayAnnotationsV1?.[chart._chartWidget.id()+':'+chart.symbol()]?.ids;
+      return {id:String(meta.id), name:meta.name, replayOwned:!!owned?.includes(meta.id),
         points:shape.getPoints ? shape.getPoints() : [],
         properties:shape.getProperties ? shape.getProperties() : {}};
     });

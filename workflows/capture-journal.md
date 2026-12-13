@@ -81,8 +81,8 @@ P/L remains unavailable if entry-specific fees are absent; preserve broker total
 Run the read-only notes backend check before accessing TradingView:
 
 ```sh
-node --input-type=module --env-file=.env -e "import {preflightNotes} from './workflows/capture-notes.mjs'; console.log(await preflightNotes('journal'))"
-node --env-file=.env workflows/journal-capture.mjs snapshot YYYY-MM-DD /absolute/new/run --notes-only
+node --input-type=module --env-file-if-exists=.env -e "import {preflightNotes} from './workflows/capture-notes.mjs'; console.log(await preflightNotes('journal'))"
+node --env-file-if-exists=.env workflows/journal-capture.mjs snapshot YYYY-MM-DD /absolute/new/run --notes-only
 ```
 
 Require ready:true. This checks entry storage availability; it does not fetch a
@@ -105,6 +105,26 @@ needed for the shared RR policy within the whole-trade evidence pack. Validate
 native labels and calculated entry/exit metrics separately. Show every fill on
 the one required chart; inspect all annotations before releasing TradingView.
 Historical per-entry attachments remain resumable only under their sealed policy.
+
+### Levels and zones for trade replay
+
+Before adding trade annotations, `journal-annotate.mjs` snapshots visible
+manual horizontal lines, horizontal rays, rectangles, trend lines and rays
+on each trade's chart symbol. It records the original time and price anchors,
+labels, colors, fill styles and extensions. Hidden drawings, indicator graphics,
+free-form commentary, position tools and drawings from the replay helper are
+excluded. Capture records the markings present at that moment, including any
+marks the user added after the fill.
+
+Keep `chart_annotations.replay_markings` from the annotation draft in the
+accepted review. It includes the chart symbol and a list that may be empty.
+The pack seals this field and the notes publisher writes and reads it back
+before deleting the pack. The Git-ignored `replay-markings/` directory in this
+checkout stores one snapshot per journal trade ID and first-fill Pacific date.
+The local replay helper reads the same directory, so the markings are available
+to **Replay trade** on this machine after pack cleanup. Replay recreates the
+drawings with layout autosave disabled and reuses matching user drawings.
+Previously sealed packs can finish without this field.
 
 ## 2. Restore and release the chart
 
@@ -161,7 +181,7 @@ checklist selection. For default capture, prepare the scoped checklist plan
 below before running the save helper:
 
 ```sh
-node --env-file=.env workflows/journal-notes.mjs PACK PACK/notes-input.json
+node --env-file-if-exists=.env workflows/journal-notes.mjs PACK PACK/notes-input.json
 ```
 
 This reads a fresh server-only baseline, validates pack/image integrity and
@@ -178,7 +198,8 @@ capture window. No routine app screen checks, CSV exports or restore tests.
 
 Completion requires the shared policy’s verified entry/exit RR records as well
 as `notes-only-complete.json` with verified charts/native RR/notes,
-entry attachments, daily notes/resources and preserved financial fields/tags.
+entry attachments when applicable, daily notes/resources, preserved financial
+fields/tags and read-back receipts for captured replay markings.
 The notes publisher preserves tags; checklist selections are a separate verified
 API step below. Its completion file alone does not establish checklist completion.
 Keep completed records and unresolved

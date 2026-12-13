@@ -23,7 +23,7 @@ async function setup(t){
   const deps={readPositionRR:async id=>({entity_id:id,source:'tradingview_position_tool_label',label:'3',compact:true,value:3}),preflight:async()=>({ready:true}),evaluate:async expression=>{reads++;return structuredClone(expression.includes('facade')?snapshot:expression.includes('if (true)')?evidence.identity:evidence);},
     captureFull:async()=>Buffer.from('full').toString('base64'),captureScreenshot:async()=>Buffer.from('day').toString('base64'),graphics:{},
     isolate:async trades=>trades.map((t,i)=>({source_id:t.source_id,screenshot:{base64:Buffer.from('image'+i).toString('base64')}}))};
-  return {directory:path.join(parent,'pack'),deps,snapshot,evidence,reads:()=>reads};
+  return {directory:path.join(parent,'pack'),markingsDir:path.join(parent,'replay-markings'),deps,snapshot,evidence,reads:()=>reads};
 }
 test('seals replay evidence and permits offline review assembly; publishing fails before requests',async t=>{
   const f=await setup(t),ready=await freezeReplayDay('2026-09-01',f.directory,{grouping:'flat_to_flat',automaticPositions:false,deps:f.deps}),reads=f.reads();
@@ -131,8 +131,9 @@ test('notes publication saves native RR and fails when backend does not retain i
  else throw Error('Unexpected route '+route);
  return {ok:true,headers:{get:()=>null},json:async()=>structuredClone(value)};
  };
- if(discard)await assert.rejects(publishNotes(f.directory,input,{base:'http://fixture',request}),/verification failed/);
- else{const result=await publishNotes(f.directory,input,{base:'http://fixture',request});assert.equal(result.rr_verified,true);assert.equal(result.ticks_verified,true);assert(records.every(r=>r.rr===3));assert(records.every(r=>r.notes.includes('Actual entry-to-exit move:')));}
+ const options={base:'http://fixture',request,markingsDir:f.markingsDir};
+ if(discard)await assert.rejects(publishNotes(f.directory,input,options),/verification failed/);
+ else{const result=await publishNotes(f.directory,input,options);assert.equal(result.rr_verified,true);assert.equal(result.ticks_verified,true);assert(records.every(r=>r.rr===3));assert(records.every(r=>r.notes.includes('Actual entry-to-exit move:')));}
  }
 });
 
@@ -196,8 +197,9 @@ test('new app-fee captures publish modeled costs and verify the untouched source
   else throw Error('Unexpected route '+route);
   return {ok:true,headers:{get:()=>null},json:async()=>JSON.parse(JSON.stringify(value))};
  };
- await assert.rejects(publishNotes(f.directory,input,{base:'http://fixture',request}),/not supported/);assert.equal(posted,0);
- feeSupport=true;const result=await publishNotes(f.directory,input,{base:'http://fixture',request});
+ const options={base:'http://fixture',request,markingsDir:f.markingsDir};
+ await assert.rejects(publishNotes(f.directory,input,options),/not supported/);assert.equal(posted,0);
+ feeSupport=true;const result=await publishNotes(f.directory,input,options);
  assert.equal(result.net_pnl,275.6);assert.equal(result.modeled_fees_verified,true);assert.equal(posted,1);
  assert.equal(records.reduce((n,r)=>n+r.replay_execution.commission,0),21.9);
  assert(records.every(r=>Number.isFinite(r.replay_execution.rr_metrics.final_rr)));

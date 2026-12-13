@@ -1,4 +1,5 @@
-import { evaluate } from '../connection.js';
+import { loadMarks, restoreMarks, snapshotExpression } from './replay-markings.js';
+import { evaluate, evaluateAsync } from '../connection.js';
 import { jumpToReplay, validateReplayPlan } from './replay-jump.js';
 import { getOhlcv } from './data.js';
 import { getProperties } from './drawing.js';
@@ -43,6 +44,8 @@ async function verifyAnnotations(receipt, annotationPlan, tickSize) {
 
 export async function replayWithAnnotations(plan) {
   const window = annotationWindow(plan);
+  const marks = await loadMarks(plan);
+  let markingIds = [];
   let receipt;
   let restored = false;
   try {
@@ -71,12 +74,19 @@ export async function replayWithAnnotations(plan) {
     await new Promise(resolve => setTimeout(resolve, 600));
     await evaluate(layout);
     const geometry = await evaluate(`(()=>{const m=${CHART}._chartWidget.model(),s=m.mainSeries(),ts=m.timeScale(),ps=s.priceScale(),first=s.firstValue();return {width:ts.width(),height:ps.height(),bars:${JSON.stringify(context)}.map(b=>({time:b.time,x:ts.timeToCoordinate(b.time),highY:ps.priceToCoordinate(b.high,first),lowY:ps.priceToCoordinate(b.low,first),openY:ps.priceToCoordinate(b.open,first),closeY:ps.priceToCoordinate(b.close,first)}))};})()`);
+    if (marks.length) {
+      markingIds = await evaluateAsync(`(()=>{const chart=${CHART};const current=${snapshotExpression('chart')};
+        if(current.symbol!==${JSON.stringify(plan.symbol)})throw Error('Chart changed before restoring markings');
+        return (${restoreMarks})(chart,${JSON.stringify(marks)},current.marks,${plan.targetTime / 1000});
+      })()`);
+    }
     receipt = await drawTradeAnnotations(annotationPlan, { disableSave: true, geometry });
+    receipt.annotation_ids.push(...markingIds);
     const rr = await verifyAnnotations(receipt, annotationPlan, instrument.tick_size);
     await evaluate(`(()=>{const c=${CHART};const r=window.${REGISTRY}||(window.${REGISTRY}={});r[c._chartWidget.id()+':'+c.symbol()]={ids:${JSON.stringify(receipt.annotation_ids)},source:${JSON.stringify(plan.annotation.source)},tradeId:${plan.annotation.tradeId}};return true;})()`);
-    return { ...result, annotations: { verified: true, source: plan.annotation.source, tradeId: plan.annotation.tradeId, fillCount: receipt.transaction_markers.length, positionId: receipt.position_entity_id, nativeRR: rr.value, policy: annotationPlan.position_policy || 'option_underlying', drawingIds: receipt.annotation_ids } };
+    return { ...result, annotations: { verified: true, markingCount: marks.length, source: plan.annotation.source, tradeId: plan.annotation.tradeId, fillCount: receipt.transaction_markers.length, positionId: receipt.position_entity_id, nativeRR: rr.value, policy: annotationPlan.position_policy || 'option_underlying', drawingIds: receipt.annotation_ids } };
   } catch (error) {
-    if (receipt) await removeJournalAnnotations(receipt.annotation_ids).catch(() => {});
+    if (receipt || markingIds.length) await removeJournalAnnotations(receipt?.annotation_ids || markingIds).catch(() => {});
     throw error;
   } finally {
     if (!restored) await jumpToReplay(plan).catch(() => {});
