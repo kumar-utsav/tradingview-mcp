@@ -39,6 +39,9 @@ unchanged and resumable.
   preserve existing checklist selections, save through dedicated replay-fill
   ingestion and independently verify images, native RR, notes and execution facts.
   Never publish these records through manual-drawing ingestion.
+- Include saved levels and zones for the Pacific date and chart symbol in replay
+  screenshots. Save and verify the day's drawing snapshot in the Ubuntu database.
+  A `drawings_only` result completes a capture day with no trade rows.
 
 Replay transactions come from TradingView; journal transactions come from the
 trading app. Both use the same generated chart annotations. No replay advance,

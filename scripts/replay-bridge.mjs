@@ -1,15 +1,12 @@
 #!/usr/bin/env node
-import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { homedir } from 'node:os';
 import { replayWithAnnotations } from '../src/core/replay-annotations.js';
+import { createDayMarkingsClient, readReplayBridgeConfig } from '../src/core/day-markings.js';
 import { disconnect } from '../src/connection.js';
 
-const configPath = process.env.REPLAY_BRIDGE_CONFIG || `${homedir()}/.config/tradingview-mcp/replay-bridge.json`;
-const config = JSON.parse(await readFile(configPath, 'utf8'));
-const base = new URL(config.backendUrl);
-if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password) throw Error('Invalid backend URL');
-if (typeof config.token !== 'string' || config.token.length < 32) throw Error('Replay bridge token is missing');
+const config = await readReplayBridgeConfig();
+const { base } = config;
+const { load } = createDayMarkingsClient(config);
 const instance = randomUUID();
 let stopping = false;
 process.on('SIGINT', () => { stopping = true; });
@@ -37,7 +34,7 @@ try {
       if (!job) { await sleep(1000); continue; }
       let result, error;
       try {
-        result = await replayWithAnnotations(job.plan);
+        result = await replayWithAnnotations(job.plan, { loadDay: load });
         console.log(`Opened ${job.plan.symbol}: ${job.plan.targetLabel}`);
       } catch (failure) { error = failure.message; console.error(`Replay failed: ${error}`); }
       // Retry acknowledgment only: never repeat a chart mutation after a network failure.

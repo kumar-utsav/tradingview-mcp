@@ -5,7 +5,6 @@ import path from 'node:path';
 import os from 'node:os';
 import {createPack,resumePack,parseNotes} from './journal-pack.mjs';
 import {reviewTemplate} from './journal-capture.mjs';
-import {loadMarks} from '../src/core/replay-markings.js';
 
 const image=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=','base64');
 const date='2026-10-06',start=Date.parse(`${date}T13:46:00Z`)/1000;
@@ -116,16 +115,19 @@ test('notes-only journal pack saves supplied summaries, entry captures and daily
   else throw Error('Unexpected API call: '+route);
   return {ok:true,json:async()=>structuredClone(result)};
  };
- const markingsDir=path.join(f.dir,'replay-markings');
- const options={base:'http://fixture',request,markingsDir};
- await fs.writeFile(markingsDir,'simulate an unavailable archive');
- await assert.rejects(publishJournalNotes(f.pack,inputPath,options),/EEXIST/);
+ let archiveReady=false;
+ const options={base:'http://fixture',request,saveMarkings:async(source,day,snapshot,capturedAt)=>{
+   if(!archiveReady)throw Error('Day archive unavailable');
+   assert.equal(source,'journal');assert.equal(day,date);
+   assert.equal(new Date(capturedAt).toISOString(),capturedAt);
+   assert.deepEqual(snapshot,{symbol:'AMEX:SPY',marks});
+   return snapshot.marks.length;
+ }};
+ await assert.rejects(publishJournalNotes(f.pack,inputPath,options),/Day archive unavailable/);
  await assert.rejects(fs.stat(path.join(f.pack,'notes-only-complete.json')),/ENOENT/);
- await fs.unlink(markingsDir);
+ archiveReady=true;
  const first=await publishJournalNotes(f.pack,inputPath,options);assert.equal(first.status,'complete');assert.equal(first.entry_captures[0].entry_count,1);assert.equal(row.rr,2);assert.equal(row.profit_loss,20);assert.deepEqual(row.transactions,f.snapshot.trades[0].transactions);assert.deepEqual(row.tags,['old']);assert(row.notes.startsWith('<p>Original</p>'));assert(row.notes.includes('<ul>'));assert(daily.notes.startsWith('<p>Existing day note</p>'));assert.deepEqual(daily.external_resources,[{url:'https://example.com/existing'}]);assert(calls.every(([route])=>!route.includes('capture-review')&&!route.startsWith('/tags')));
- assert.deepEqual(first.replay_markings,[{trade_id:row.id,count:1,verified:true}]);
- // Replay only needs the archive and the trade's saved fills after pack cleanup.
- assert.deepEqual(await loadMarks({symbol:'AMEX:SPY',annotation:{source:'journal',tradeId:row.id,trade:row}},markingsDir),marks);
+ assert.deepEqual(first.replay_markings,[{symbol:'AMEX:SPY',count:1,verified:true}]);
  assert.equal(row.notes.match(/Waited for the retest/g).length,1);
 });
 

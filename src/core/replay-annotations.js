@@ -1,4 +1,4 @@
-import { loadMarks, restoreMarks, snapshotExpression } from './replay-markings.js';
+import { loadMarks, markingEntryDate, restoreMarks, snapshotExpression } from './replay-markings.js';
 import { evaluate, evaluateAsync } from '../connection.js';
 import { jumpToReplay, validateReplayPlan } from './replay-jump.js';
 import { getOhlcv } from './data.js';
@@ -42,9 +42,12 @@ async function verifyAnnotations(receipt, annotationPlan, tickSize) {
   return rr;
 }
 
-export async function replayWithAnnotations(plan) {
+export async function replayWithAnnotations(plan, { loadDay } = {}) {
   const window = annotationWindow(plan);
-  const marks = await loadMarks(plan);
+  const tradeDate = String(plan.annotation.trade.date ?? '').slice(0, 10);
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(tradeDate) ? tradeDate : markingEntryDate(plan.annotation.trade);
+  const day = loadDay && await loadDay(date, plan.symbol);
+  const marks = day ? day.marks : await loadMarks(plan);
   let markingIds = [];
   let receipt;
   let restored = false;

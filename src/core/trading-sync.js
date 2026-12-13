@@ -1615,12 +1615,16 @@ export function frozenChartEvidenceExpression(date, identityOnly = false, includ
       ? window.TradingViewApi.activeChart() : ${CHART_API};
     if (!chart) throw new Error('No active chart found');
     var symbol = chart.symbolExt();
+    const registry=window.__tradeReplayAnnotationsV1;
+    const chartId=registry && chart._chartWidget.id();
+    const owned=new Set(registry
+      ? [...(registry[chartId+':'+chart.symbol()]?.ids||[]),...(registry[chartId]?.ids||[])].map(String)
+      : []);
     var shapes = (chart.getAllShapes() || []).filter(function(meta) {
       return ${includeCommentary ? 'true' : 'false'} || !/text|note|callout|balloon/i.test(meta.name);
     }).map(function(meta) {
       var shape = chart.getShapeById(meta.id);
-      const owned=window.__tradeReplayAnnotationsV1?.[chart._chartWidget.id()+':'+chart.symbol()]?.ids;
-      return {id:String(meta.id), name:meta.name, replayOwned:!!owned?.includes(meta.id),
+      return {id:String(meta.id), name:meta.name, replayOwned:owned.has(String(meta.id)),
         points:shape.getPoints ? shape.getPoints() : [],
         properties:shape.getProperties ? shape.getProperties() : {}};
     });
@@ -1636,7 +1640,7 @@ export function frozenChartEvidenceExpression(date, identityOnly = false, includ
       if (d<target) break;
     }
     var identity = {source:window.location.pathname,
-      symbol:symbol.symbol || symbol.ticker, resolution:String(chart.resolution()),
+      symbol:symbol.full_name || chart.symbol?.() || symbol.symbol || symbol.ticker, resolution:String(chart.resolution()),
       studies:chart.getAllStudies ? chart.getAllStudies() : [],
       visible_range:chart.getVisibleRange(), last_bar:last,
       drawings:shapes.filter(function(s) {return !/text|note|callout|balloon/i.test(s.name);})

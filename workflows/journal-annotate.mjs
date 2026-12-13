@@ -1,17 +1,19 @@
 import {snapshotExpression,validateMarkSnapshot} from '../src/core/replay-markings.js';
+import {frozenChartEvidenceExpression} from '../src/core/trading-sync.js';
+import {finishDrawingSnapshot} from './drawings-only.mjs';
 import {retestStop} from '../src/core/retest-stop.js';
 import {isFuturesJournal, journalChartSymbol, journalTargetExit} from './journal-instrument.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {assertCapturePath} from './capture-paths.mjs';
 import { pathToFileURL } from 'node:url';
-import { evaluate } from '../src/connection.js';
+import { disconnect, evaluate } from '../src/connection.js';
 import { getState, getVisibleRange, setSymbol } from '../src/core/chart.js';
 import { status as replayStatus } from '../src/core/replay.js';
 import { getOhlcv } from '../src/core/data.js';
 import { drawShape, getProperties, setVisualOrder } from '../src/core/drawing.js';
 import { captureJournalTradeImage, removeJournalAnnotations } from './journal-screenshot.mjs';
-import { reviewTemplate, entryCandleTime, positionRR, parsePositionRRLabel } from './journal-capture.mjs';
+import { reviewTemplate, entryCandleTime, positionRR, parsePositionRRLabel, isoDate } from './journal-capture.mjs';
 
 const CHART = 'window.TradingViewApi._activeChartWidgetWV.value()';
 const STOP = 0.5;
@@ -433,8 +435,21 @@ export function prefillReview(snapshot, outputDir, annotated, skipped, snapshotP
 export async function annotateSnapshot(snapshotPath, { outputDir=path.dirname(path.resolve(snapshotPath)) }={}) {
   outputDir=assertCapturePath(outputDir);
   const snapshot=JSON.parse(await fs.readFile(snapshotPath,'utf8'));
-  const trades=snapshot.trades || [];
-  if (!trades.length) return {date:snapshot.date,annotated:[],skipped:[]};
+  const trades=snapshot.trades;
+  if(!Array.isArray(trades))throw Error('Journal snapshot is missing its trade list');
+  if (!trades.length) {
+    const date=isoDate(snapshot.date);
+    const identity=frozenChartEvidenceExpression(date,true,false);
+    const before=await evaluate(identity);
+    if(!before.last_bar)throw Error('Load the requested journal day before capturing its drawings');
+    const markings=await evaluate(snapshotExpression(CHART));
+    const capturedAt=new Date().toISOString();
+    validateMarkSnapshot(markings,before.symbol);
+    if(JSON.stringify(await evaluate(identity))!==JSON.stringify(before))
+      throw Error('Chart changed during drawings-only capture');
+    await fs.mkdir(outputDir,{recursive:true});
+    return finishDrawingSnapshot(outputDir,{source:'journal',date,snapshot:markings,capturedAt});
+  }
   const resolutions=[...new Set(trades.map(t=>String(t.time_frame)))];
   if (resolutions.length!==1 || !/^\d+$/.test(resolutions[0])) throw Error('All trades in this batch must use one minute-based chart resolution');
   await fs.mkdir(outputDir,{recursive:true});
@@ -474,6 +489,7 @@ export async function annotateSnapshot(snapshotPath, { outputDir=path.dirname(pa
         const plan=planAnnotation({...trade,instrument},candles,resolutions[0]);
         const replay_markings=await evaluate(snapshotExpression(CHART));
         validateMarkSnapshot(replay_markings,symbol);
+        replay_markings.captured_at=new Date().toISOString();
         annotated.push({...await renderTrade(plan,outputDir,seenImages),replay_markings});
       } catch(error) {
         skipped.push({id:trade.id,reason:error.message});
@@ -500,5 +516,9 @@ export async function annotateSnapshot(snapshotPath, { outputDir=path.dirname(pa
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   const [snapshotPath,outputDir]=process.argv.slice(2);
   if (!snapshotPath) throw Error('Usage: node workflows/journal-annotate.mjs /absolute/run/before.json [new-output-directory]');
-  console.log(JSON.stringify(await annotateSnapshot(snapshotPath,{outputDir}),null,2));
+  try {
+    console.log(JSON.stringify(await annotateSnapshot(snapshotPath,{outputDir}),null,2));
+  } finally {
+    await disconnect();
+  }
 }

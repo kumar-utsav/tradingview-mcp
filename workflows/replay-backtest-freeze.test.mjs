@@ -20,10 +20,10 @@ async function setup(t){
       {id:'long',name:'long_position',points:[{time:fills[0].utm/1000-180,price:7724.75},{time:fills[5].utm/1000+60}],properties:{stopLevel:22,profitLevel:66}},
       {id:'short',name:'short_position',points:[{time:fills[6].utm/1000-120,price:7730.25},{time:fills[9].utm/1000+60}],properties:{stopLevel:12,profitLevel:30}}]};
   let reads=0;
-  const deps={readPositionRR:async id=>({entity_id:id,source:'tradingview_position_tool_label',label:'3',compact:true,value:3}),preflight:async()=>({ready:true}),evaluate:async expression=>{reads++;return structuredClone(expression.includes('facade')?snapshot:expression.includes('if (true)')?evidence.identity:evidence);},
+  const deps={loadDayMarkings:async()=>null,readPositionRR:async id=>({entity_id:id,source:'tradingview_position_tool_label',label:'3',compact:true,value:3}),preflight:async()=>({ready:true}),evaluate:async expression=>{reads++;return structuredClone(expression.includes('facade')?snapshot:expression.includes('if (true)')?evidence.identity:evidence);},
     captureFull:async()=>Buffer.from('full').toString('base64'),captureScreenshot:async()=>Buffer.from('day').toString('base64'),graphics:{},
     isolate:async trades=>trades.map((t,i)=>({source_id:t.source_id,screenshot:{base64:Buffer.from('image'+i).toString('base64')}}))};
-  return {directory:path.join(parent,'pack'),markingsDir:path.join(parent,'replay-markings'),deps,snapshot,evidence,reads:()=>reads};
+  return {directory:path.join(parent,'pack'),deps,snapshot,evidence,reads:()=>reads};
 }
 test('seals replay evidence and permits offline review assembly; publishing fails before requests',async t=>{
   const f=await setup(t),ready=await freezeReplayDay('2026-09-01',f.directory,{grouping:'flat_to_flat',automaticPositions:false,deps:f.deps}),reads=f.reads();
@@ -48,6 +48,66 @@ test('failed isolation retains raw recovery without a release marker',async t=>{
   await assert.rejects(freezeReplayDay('2026-09-01',f.directory,{grouping:'flat_to_flat',automaticPositions:false,deps:f.deps}),/visibility restoration/);
   await fs.access(path.join(f.directory,'replay-raw.json'));await fs.access(path.join(f.directory,'recovery.json'));
   await assert.rejects(fs.access(path.join(f.directory,'chart-ready.json')),/ENOENT/);
+});
+test('replay capture restores the requested day markings for screenshots and only removes its copies',async t=>{
+  const f=await setup(t);
+  const date='2026-09-01';
+  const mark={name:'horizontal_line',points:[{time:1788279360,price:7720}],properties:{text:'Archived level'}};
+  const userMark={...mark,points:[{time:1788279360,price:7722}],properties:{text:'Current level'}};
+  f.evidence.drawings.push({id:'user-level',...userMark});
+  const originalDrawing={id:'user-level',name:userMark.name,points:userMark.points};
+  f.evidence.identity.drawings=[originalDrawing];
+  const temporary={id:'restored-level',name:mark.name,points:mark.points};
+  f.deps.loadDayMarkings=async(day,symbol)=>{
+    assert.equal(day,date);assert.equal(symbol,f.snapshot.symbol);
+    return {symbol,marks:[mark,{...userMark,properties:{text:'Earlier label'}}]};
+  };
+  const read=f.deps.evaluate;
+  f.deps.evaluate=async expression=>{
+    if(expression.includes('Chart changed before restoring day drawings')){
+      f.evidence.identity.drawings.push(temporary);
+      return [temporary.id];
+    }
+    if(expression.includes('journal-annotation-cleanup'))return [];
+    return read(expression);
+  };
+  f.deps.removeDrawing=async({entity_id})=>{
+    assert.equal(entity_id,temporary.id);
+    f.evidence.identity.drawings.pop();
+  };
+  f.deps.captureScreenshot=async()=>{
+    assert(f.evidence.identity.drawings.includes(temporary));
+    return Buffer.from('day with restored level').toString('base64');
+  };
+  const isolate=f.deps.isolate;
+  f.deps.isolate=async(...args)=>{
+    assert(f.evidence.identity.drawings.includes(temporary));
+    return isolate(...args);
+  };
+  await freezeReplayDay(date,f.directory,{grouping:'flat_to_flat',automaticPositions:false,deps:f.deps});
+  assert.deepEqual(f.evidence.identity.drawings,[originalDrawing]);
+  const frozen=JSON.parse(await fs.readFile(path.join(f.directory,'frozen.json')));
+  assert.deepEqual(frozen.replay_markings.marks,[userMark,mark]);
+});
+
+test('a verified replay day with zero fills saves drawings without creating trade rows',async t=>{
+  const f=await setup(t);
+  const date='2026-09-01';
+  f.snapshot.report.filledOrders=[];
+  f.snapshot.report.trades=[];
+  f.evidence.identity.last_bar=f.evidence.bars[0];
+  const mark={name:'horizontal_line',points:[{time:1788279360,price:7720}],properties:{}};
+  f.evidence.drawings=[mark];
+  f.deps.saveDayMarkings=async(source,day,snapshot)=>{
+    assert.equal(source,'backtest');assert.equal(day,date);
+    assert.deepEqual(snapshot,{symbol:f.snapshot.symbol,marks:[mark]});
+    return 1;
+  };
+  const result=await freezeReplayDay(date,f.directory,{notesOnly:true,deps:f.deps});
+  assert.equal(result.capture_kind,'drawings_only');
+  assert.equal(result.trade_count,0);
+  assert.equal(result.marking_count,1);
+  await assert.rejects(fs.access(path.join(f.directory,'ledger.json')),/ENOENT/);
 });
 test('a changing fill report fails without sealing success',async t=>{
   const f=await setup(t),read=f.deps.evaluate;let snapshots=0;
@@ -131,9 +191,15 @@ test('notes publication saves native RR and fails when backend does not retain i
  else throw Error('Unexpected route '+route);
  return {ok:true,headers:{get:()=>null},json:async()=>structuredClone(value)};
  };
- const options={base:'http://fixture',request,markingsDir:f.markingsDir};
+ let markingWrites=0;
+ const options={base:'http://fixture',request,saveMarkings:async(source,date,snapshot,capturedAt)=>{
+   markingWrites++;
+   assert.equal(source,'backtest');assert.equal(date,info.date);assert.equal(snapshot.symbol,f.snapshot.symbol);
+   assert.equal(new Date(capturedAt).toISOString(),capturedAt);return snapshot.marks.length;
+ }};
  if(discard)await assert.rejects(publishNotes(f.directory,input,options),/verification failed/);
  else{const result=await publishNotes(f.directory,input,options);assert.equal(result.rr_verified,true);assert.equal(result.ticks_verified,true);assert(records.every(r=>r.rr===3));assert(records.every(r=>r.notes.includes('Actual entry-to-exit move:')));}
+ assert.equal(markingWrites,discard?0:1);
  }
 });
 
@@ -197,7 +263,7 @@ test('new app-fee captures publish modeled costs and verify the untouched source
   else throw Error('Unexpected route '+route);
   return {ok:true,headers:{get:()=>null},json:async()=>JSON.parse(JSON.stringify(value))};
  };
- const options={base:'http://fixture',request,markingsDir:f.markingsDir};
+ const options={base:'http://fixture',request,saveMarkings:async(_source,_date,snapshot)=>snapshot.marks.length};
  await assert.rejects(publishNotes(f.directory,input,options),/not supported/);assert.equal(posted,0);
  feeSupport=true;const result=await publishNotes(f.directory,input,options);
  assert.equal(result.net_pnl,275.6);assert.equal(result.modeled_fees_verified,true);assert.equal(posted,1);

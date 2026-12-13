@@ -122,8 +122,10 @@ do not apply the option/underlying stop rule to futures.
    checklist plan outside the pack before publishing (the publisher deletes a
    verified pack), then save and verify checklist-only selections as described
    in the maintained workflow. The publisher saves and verifies the sealed
-   drawing snapshots in the local replay archive before pack cleanup.
-   **Replay trade** restores the drawings from that archive.
+   drawing snapshots in the Ubuntu database by Pacific date and chart symbol
+   before pack cleanup. **Replay trade** restores the drawings from that archive.
+   When a day has no imported trades, use the annotation helper to save a
+   `drawings_only` snapshot from the chart loaded for that date.
    Never access or restore TradingView after release.
    Failed saves remain resumable.
 

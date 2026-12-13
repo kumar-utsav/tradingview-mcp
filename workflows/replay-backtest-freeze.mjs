@@ -1,4 +1,7 @@
-import {selectMarks} from '../src/core/replay-markings.js';
+import {restoreMarks,selectMarks} from '../src/core/replay-markings.js';
+import {loadDayMarkings} from '../src/core/day-markings.js';
+import {removeJournalAnnotations} from './journal-screenshot.mjs';
+import {finishDrawingSnapshot} from './drawings-only.mjs';
 import {replayFinalRR} from '../src/core/final-rr.js';
 import {planAnnotation,renderTrade} from './journal-annotate.mjs';
 import {annotateFuturesFills,cleanupFuturesFills} from './futures-fill-annotations.mjs';
@@ -80,10 +83,28 @@ export async function freezeReplayDay(date,directory,{deps={},grouping='per_entr
   if(!original)throw Error('Original replay screenshot was empty');
   await write(path.join(directory,'annotated-start.png'),Buffer.from(original,'base64'));
   const evidence=await read(frozenChartEvidenceExpression(date,false,false));
+  const capturedAt=new Date().toISOString();
   await write(path.join(directory,'recovery.json'),json({snapshot,evidence}));
-  const rawLedger=buildReplayLedger(snapshot,date);
+  if(snapshot.symbol!==evidence.identity.symbol)throw Error('Replay report and chart symbols do not match');
+  const liveMarks=selectMarks(evidence.drawings);
+  const archived=await (deps.loadDayMarkings||loadDayMarkings)(date,snapshot.symbol);
+  const archivedOnly=(archived?.marks||[]).filter(mark=>!liveMarks.some(live=>
+    live.name===mark.name && live.points.every((point,i)=>
+      Math.abs(point.price-mark.points[i].price)<1e-7 &&
+      (mark.name==='horizontal_line'||point.time===mark.points[i].time))));
+  const replayMarkings={symbol:snapshot.symbol,marks:[...liveMarks,...archivedOnly]};
+  const rawLedger=snapshot.report.filledOrders.length?buildReplayLedger(snapshot,date):null;
+  if(!rawLedger?.trades.length){
+    if(!snapshot.report.filledOrders.length &&
+      (snapshot.report.firstTradeIndex!==0||!Array.isArray(snapshot.report.trades)||snapshot.report.trades.length))
+      throw Error('Complete empty replay report required for a drawings-only capture');
+    if(!evidence.identity.last_bar)throw Error('The requested session has no loaded candle to verify a drawings-only capture');
+    const current=await read(frozenChartEvidenceExpression(date,true,false));
+    if(json(current)!==json(evidence.identity)||json(await readAsync(replaySnapshotExpression))!==json(snapshot))
+      throw Error('Chart or replay report changed during drawings-only capture');
+    return finishDrawingSnapshot(directory,{source:'backtest',date,snapshot:replayMarkings,capturedAt},deps.saveDayMarkings);
+  }
   const ledger=grouping==='per_entry'?ledgerByEntry(rawLedger):rawLedger;
-  if(!ledger.trades.length)throw Error('No replay trades entered on requested Pacific date');
   if(ledger.trades.some(t=>t.status!=='closed'))throw Error('Open replay position retained in recovery; completed-trade capture requires a flat position');
   if(!automaticPositions)ledger.trades=mapReplayDrawings(ledger,evidence);
   const candleSeconds=Number(evidence.identity.resolution)*60;
@@ -101,10 +122,11 @@ export async function freezeReplayDay(date,directory,{deps={},grouping='per_entr
     if(!evidence.bars.some(b=>b[0]===entryCandle))throw Error('Entry candle not loaded');
   }
   const generated=[];
+  let markingIds=[];
   const identity=json(evidence.identity),reportIdentity=json(snapshot);
   async function unchanged(){
     const current=await read(frozenChartEvidenceExpression(date,true,false));
-    current.drawings=current.drawings?.filter(d=>!generated.includes(d.id));
+    current.drawings=current.drawings?.filter(d=>!generated.includes(d.id)&&!markingIds.includes(d.id));
     if(json(current)!==identity||json(await readAsync(replaySnapshotExpression))!==reportIdentity)throw Error('Chart or replay fills changed during capture; retain recovery and coordinate a retry');
   }
   await unchanged();
@@ -116,22 +138,36 @@ export async function freezeReplayDay(date,directory,{deps={},grouping='per_entr
       catch(e){graphics[kind].push({study:study.name,success:false,error:e.message});}
     }
   }
-  const day=await capture(read);if(!day)throw Error('Day screenshot was empty');
-  await write(path.join(directory,'day.png'),Buffer.from(day,'base64'));
-  const images=automaticPositions
+  let images;
+  try {
+    await unchanged();
+    if(archivedOnly.length){
+      const present=selectMarks(evidence.drawings.map(d=>({...d,replayOwned:false})));
+      markingIds=await readAsync(`(()=>{const chart=window.TradingViewApi._activeChartWidgetWV.value();
+        if(chart.symbol()!==${json(snapshot.symbol)})throw Error('Chart changed before restoring day drawings');
+        return (${restoreMarks})(chart,${json(archivedOnly)},${json(present)},${evidence.identity.last_bar?.[0]||0})
+          .then(ids=>ids.map(String));})()`);
+    }
+    const day=await capture(read);if(!day)throw Error('Day screenshot was empty');
+    await write(path.join(directory,'day.png'),Buffer.from(day,'base64'));
+    images=automaticPositions
     ? await (deps.captureAnnotations||captureReplayAnnotations)(ledger,evidence,directory)
     : await (deps.isolate||captureIsolatedTradeScreenshots)(ledger.trades,ledger.trades.map(t=>({source_id:t.source_id,drawing_id:t.drawing.id})),{
     evaluate:read,evaluateAsync:readAsync,
     beforeTrade:async target=>{const index=ledger.trades.findIndex(t=>t.source_id===target.source_id),trade=ledger.trades[index];trade.fill_annotations=[];try{await (deps.annotateFills||annotateFuturesFills)(trade,snapshot.resolution,generated,trade.fill_annotations);}finally{await write(path.join(directory,`fill-annotations-${index+1}.json`),json({source_id:trade.source_id,generated_ids:[...generated],annotations:trade.fill_annotations}));}},
     afterTrade:async()=>{await (deps.cleanupFills||cleanupFuturesFills)(generated);},
     captureScreenshot:async()=>{await unchanged();const image=await capture(read);await unchanged();return image;}
-  },day);
+    },day);
+  } finally {
+    if(markingIds.length)await removeJournalAnnotations(markingIds,{evaluate:read,remove:deps.removeDrawing});
+    markingIds=[];
+  }
   await unchanged(); // Includes restored geometry/range, replay clock and full report.
   if(images.length!==ledger.trades.length||images.some((im,i)=>im.source_id!==ledger.trades[i].source_id||!im.screenshot?.base64))throw Error('Incomplete or mismatched isolated replay screenshots');
   for(let i=0;i<images.length;i++)await write(path.join(directory,`position-${i+1}.png`),Buffer.from(images[i].screenshot.base64,'base64'));
   for(const trade of ledger.trades)trade.rr_metrics=replayFinalRR(trade,ledger.trades);
   const frozen={version:1,capture_kind:'replay_fills',...(notesOnly?{notes_only:true}:{questionnaire_version:1}),idempotency_key:randomUUID(),frozen_at:new Date().toISOString(),
-    ledger,replay_markings:{symbol:ledger.symbol,marks:selectMarks(evidence.drawings)},evidence:{...evidence,graphics},screenshot_mapping:images.map((im,i)=>({source_id:im.source_id,file:`position-${i+1}.png`}))};
+    ledger,replay_markings:{...replayMarkings,captured_at:capturedAt},evidence:{...evidence,graphics},screenshot_mapping:images.map((im,i)=>({source_id:im.source_id,file:`position-${i+1}.png`}))};
   if(notesOnly && readiness.capabilities?.modeled_replay_fees===true && /^(MES|MNQ)(1!|[FGHJKMNQUVXZ]\d{1,4})?$/.test(ledger.symbol.split(':').pop()))
     frozen.fee_model={id:REPLAY_FEE_MODEL,request_id:frozen.idempotency_key,applied_at:frozen.frozen_at};
   await write(path.join(directory,'frozen.json'),json(frozen));

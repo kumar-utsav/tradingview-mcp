@@ -111,6 +111,14 @@ dates as coverage limits. Drawing geometry cannot prove historical initial risk,
 stop changes or realized R. Require unique drawing matches and visible complete
 entry-to-exit intervals; fail rather than invent evidence.
 
+Replay capture loads the PostgreSQL drawing snapshot for the Pacific date and
+chart symbol before taking screenshots. Existing manual drawings take precedence
+when they have the same anchors. Missing saved levels and zones are restored
+temporarily for the screenshots. The publisher saves and verifies the combined
+snapshot before pack cleanup. A verified day without trades can return a
+`drawings_only` result. If that save fails, retry from its sealed files with
+`node workflows/drawings-only.mjs PACK`.
+
 For drawing-based backtests, run:
 
 ```sh

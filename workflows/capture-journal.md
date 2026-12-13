@@ -117,14 +117,17 @@ excluded. Capture records the markings present at that moment, including any
 marks the user added after the fill.
 
 Keep `chart_annotations.replay_markings` from the annotation draft in the
-accepted review. It includes the chart symbol and a list that may be empty.
-The pack seals this field and the notes publisher writes and reads it back
-before deleting the pack. The Git-ignored `replay-markings/` directory in this
-checkout stores one snapshot per journal trade ID and first-fill Pacific date.
-The local replay helper reads the same directory, so the markings are available
-to **Replay trade** on this machine after pack cleanup. Replay recreates the
-drawings with layout autosave disabled and reuses matching user drawings.
-Previously sealed packs can finish without this field.
+accepted review. The notes publisher saves and reads back one snapshot per Pacific
+date and TradingView symbol in PostgreSQL on Ubuntu before deleting the pack.
+If several trades share a symbol, the publisher uses the latest chart snapshot
+in the pack. **Replay trade** looks up the saved drawings by date and symbol,
+reuses matching user drawings, and recreates missing ones with layout autosave
+disabled. Previously sealed packs can finish without this field.
+
+For a date with no imported trades, load the requested day on the intended chart
+and run the same annotation command. It verifies that the day is loaded, saves
+that chart's drawings, and returns a `drawings_only` result. On a database error,
+retry from the saved pack with `node workflows/drawings-only.mjs PACK`.
 
 ## 2. Restore and release the chart
 

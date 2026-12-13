@@ -221,9 +221,11 @@ views are attachments to imported rows, so totals are counted once. Save and
 verify from the sealed pack without TradingView access. No historical capture
 is selected by a request to edit the workflow.
 
-For new journal captures, freeze the user's visible manual levels and zones
-before adding annotations. Verify their local replay archive before deleting the
-sealed pack. Replay trade restores the archived drawings alongside the fills.
+For new journal and backtest captures, freeze the user's visible manual levels
+and zones. Save and verify the snapshot in the Ubuntu database by Pacific date
+and chart symbol before deleting the sealed pack. Replay capture loads the
+day's saved drawings before screenshots. Replay trade restores them alongside
+the fills.
 
 These two personal skills are linked from `/Users/utsav/.agents/skills/`, so
 requests can originate in any local Codex project. Resolve their relative

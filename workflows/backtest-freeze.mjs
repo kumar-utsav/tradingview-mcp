@@ -6,6 +6,9 @@ import {freezeBacktestDay,publishFrozenBacktestDay} from '../src/core/trading-sy
 import {disconnect,evaluate} from '../src/connection.js';
 import {isoDate} from './verify-tags.mjs';
 import {assertCapturePath} from './capture-paths.mjs';
+import {selectMarks} from '../src/core/replay-markings.js';
+import {saveDayMarkings} from '../src/core/day-markings.js';
+import {finishDrawingSnapshot} from './drawings-only.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 async function durableWrite(file, value) {
@@ -33,6 +36,10 @@ export async function freezeDay(date, directory, {capture=freezeBacktestDay,note
       },null,2));
     }
   }});
+  if(!bundle.payload.trades.length&&bundle.evidence.identity?.last_bar){
+    const snapshot={symbol:bundle.evidence.identity.symbol,marks:selectMarks(bundle.evidence.drawings)};
+    return finishDrawingSnapshot(directory,{source:'backtest',date,snapshot,capturedAt:bundle.frozen_at});
+  }
   const frozen=await fs.readFile(path.join(directory,'frozen.json'),'utf8');
   const ready={date,...(questionnaireVersion===1?{questionnaire_version:1}:{}),notes_mode:notesMode,chart_released:true,ingestion_complete:false,
     trade_count:bundle.payload.trades.length,idempotency_key:bundle.idempotency_key,
@@ -83,7 +90,7 @@ export async function assembleNotes(directory,notesFile) {
   return state;
 }
 
-export async function publishDay(directory,{publish=publishFrozenBacktestDay}={}) {
+export async function publishDay(directory,{publish=publishFrozenBacktestDay,saveMarkings=saveDayMarkings}={}) {
   const frozen=await fs.readFile(path.join(directory,'frozen.json'),'utf8');
   const ready=JSON.parse(await fs.readFile(path.join(directory,'chart-ready.json'),'utf8'));
   const before=JSON.parse(await fs.readFile(path.join(directory,'before.json'),'utf8'));
@@ -107,6 +114,10 @@ export async function publishDay(directory,{publish=publishFrozenBacktestDay}={}
     if(JSON.stringify(withoutNotes(bundle))!==JSON.stringify(withoutNotes(original)))throw Error('Only chat notes may change frozen capture');
   }
   const result=await publish(bundle);
+  if(bundle.evidence.identity?.symbol){
+    const snapshot={symbol:bundle.evidence.identity.symbol,marks:selectMarks(bundle.evidence.drawings)};
+    result.marking_count=await saveMarkings('backtest',ready.date,snapshot,bundle.frozen_at);
+  }
   // A retry must use the same frozen bundle/key, never recapture the current chart.
   await durableWrite(path.join(directory,`publish-${Date.now()}-${randomUUID()}.json`),JSON.stringify(result,null,2));
   return result;

@@ -1,4 +1,4 @@
-import {saveMarks} from '../src/core/replay-markings.js';
+import {saveDayMarkings} from '../src/core/day-markings.js';
 import {retestStop} from '../src/core/retest-stop.js';
 import {replayFinalRR} from '../src/core/final-rr.js';
 import {capturedTicks,ticksNote} from '../src/core/captured-ticks.js';
@@ -17,7 +17,7 @@ import {buildReplayLedger,ledgerByEntry} from '../src/core/replay-capture.js';
 import {expectedReplayFeeLedger} from '../src/core/replay-fee-expectations.js';
 const hash=x=>createHash('sha256').update(x).digest('hex');
 const read=async p=>JSON.parse(await fs.readFile(p,'utf8'));
-export async function publishNotes(pack,inputFile,{base=process.env.TRADING_API_URL||process.env.TRADING_BACKEND_URL||'http://100.125.89.9:5555',request=fetch,markingsDir}={}){
+export async function publishNotes(pack,inputFile,{base=process.env.TRADING_API_URL||process.env.TRADING_BACKEND_URL||'http://100.125.89.9:5555',request=fetch,saveMarkings=saveDayMarkings}={}){
  const amendment=await read(path.join(pack,'fee-amendment.json')).catch(e=>{if(e.code==='ENOENT')return null;throw e;});
  const info=await inspectPack(pack),input=await read(inputFile);
  if(info.capture_kind!=='replay_fills')throw Error('Drawing packs use backtest-freeze assemble/publish');
@@ -101,9 +101,9 @@ export async function publishNotes(pack,inputFile,{base=process.env.TRADING_API_
  const daily=dated(await api('/backtest/daily-notes'));
  if(input.daily&&daily?.notes!==expectedDaily)throw Error('Daily note verification failed');
  if(JSON.stringify(daily?.external_resources||[])!==JSON.stringify(dailyBefore?.external_resources||[]))throw Error('Daily resources changed');
- if(frozen.replay_markings)for(const row of progress)
-  row.marking_count=await saveMarks('backtest',row.trade_id,info.date,frozen.replay_markings,markingsDir);
- const complete={status:'complete',date:info.date,trades:progress,ticks_verified:true,rr_verified:true,notes_verified:true,screenshots_verified:true,executions_verified:true,...(feeModel?{modeled_fees_verified:true,net_pnl:expectedLedger.net_pnl}:{}),checklist_analysis:false,existing_tags_preserved:true,tradingview_used:false};
+ const markings=frozen.replay_markings;
+ const markingCount=markings&&await saveMarkings('backtest',info.date,markings,markings.captured_at||frozen.frozen_at);
+ const complete={status:'complete',date:info.date,trades:progress,...(markings?{marking_count:markingCount}:{}),ticks_verified:true,rr_verified:true,notes_verified:true,screenshots_verified:true,executions_verified:true,...(feeModel?{modeled_fees_verified:true,net_pnl:expectedLedger.net_pnl}:{}),checklist_analysis:false,existing_tags_preserved:true,tradingview_used:false};
  await fs.writeFile(path.join(pack,'notes-only-complete.json'),JSON.stringify(complete,null,2));
  await cleanupCompletedPack(pack);
  return complete;
