@@ -82,7 +82,8 @@ Use `study_filter` parameter to target a specific indicator by name substring (e
 - `capture_screenshot` → take a screenshot (regions: "full", "chart", "strategy_tester")
 
 ### "TradingView isn't running"
-- `tv_launch` → auto-detect and launch TradingView with CDP on Mac/Win/Linux
+- Open TradingView with CDP on the Mac when using the Ubuntu MCP.
+- `tv_launch` → auto-detect and launch TradingView with CDP from a local MCP
 - `tv_health_check` → verify connection is working
 
 ### "Check my strategy / backtest results"
@@ -179,7 +180,8 @@ These tools can return large payloads. Follow these rules to avoid context bloat
 ## Architecture
 
 ```
-Codex ←→ MCP Server (stdio) ←→ CDP (localhost:9222) ←→ TradingView Desktop (Electron)
+Codex ←→ SSH stdio ←→ MCP Server (Ubuntu)
+MCP Server ←→ Ubuntu loopback:19222 ←→ SSH tunnel ←→ Mac loopback:9222 ←→ TradingView Desktop
 ```
 
 Pine graphics path: `study._graphics._primitivesCollection.dwglines.get('lines').get(false)._primitivesDataById`
@@ -228,13 +230,14 @@ day's saved drawings before screenshots. Replay trade restores them alongside
 the fills.
 
 These two personal skills are linked from `/Users/utsav/.agents/skills/`, so
-requests can originate in any local Codex project. Resolve their relative
-commands and run artifacts from `/Users/utsav/Projects/tradingview-mcp`.
+requests can originate in any local Codex project. Read the skills locally and
+run new capture commands on Ubuntu from `/home/seungja/Projects/tradingview-mcp`
+using the [Ubuntu workflow](workflows/ubuntu-capture.md).
 
 ## Temporary work and cleanup
 
 Never create capture folders or files on the Desktop. New journal/backtest run
-files belong under `/Users/utsav/Projects/tradingview-mcp/captures/`
+files belong under `/home/seungja/Projects/tradingview-mcp/captures/`
 in unique `journal/YYYY-MM-DD-run-id` or `backtest/YYYY-MM-DD-run-id` directories.
 The `/captures/` directory is Git-ignored; do not force-add capture artifacts.
 Retain unfinished packs for recovery and delete completed packs after API verification.

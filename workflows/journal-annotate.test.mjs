@@ -3,10 +3,28 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { planAnnotation as currentPlanAnnotation, placeLabels, prefillReview, positionToolLevels, validatePositionPrices, segmentIntersectsBox, preservePositionAnchors } from './journal-annotate.mjs';
-import { captureJournalTradeImage, removeJournalAnnotations } from './journal-screenshot.mjs';
+import { captureJournalTradeImage, removeJournalAnnotations, showDrawingsForCapture } from './journal-screenshot.mjs';
 import {journalChartSymbol} from './journal-instrument.mjs';
 
 const planAnnotation=(trade,bars,resolution)=>currentPlanAnnotation({...trade,stop_policy:'legacy'},bars,resolution);
+
+test('temporarily shows globally hidden drawings and restores the original setting',async()=>{
+  let hidden=true, clicks=0;
+  const document={querySelector(selector){
+    const label=hidden?'Show all drawings':'Hide all drawings';
+    return selector===`button[aria-label="${label}"]`?{click(){hidden=!hidden;clicks++;}}:null;
+  }};
+  const evaluate=expression=>vm.runInNewContext(expression,{document,setTimeout:callback=>callback()});
+  const restore=await showDrawingsForCapture(evaluate);
+  assert.equal(hidden,false);
+  const restoreNested=await showDrawingsForCapture(evaluate);
+  await restoreNested();
+  assert.equal(hidden,false);
+  await restore();
+  await restore();
+  assert.equal(hidden,true);
+  assert.equal(clicks,2);
+});
 
 test('MES broker contracts use the continuous chart without changing other instruments',()=>{
   for(const ticker of ['MES','MESZ6','MESH27','MESZ2026','CME_MINI:MESU2027','MES1!','MES2!','/MESZ6'])

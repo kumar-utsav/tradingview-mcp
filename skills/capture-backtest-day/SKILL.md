@@ -49,11 +49,11 @@ new trading, live recapture, publication or migration is implied by editing this
 workflow. Legacy manual-drawing capture is only an explicitly requested fallback.
 
 
-Create new capture runs under `/Users/utsav/Projects/tradingview-mcp/captures/backtest/YYYY-MM-DD-run-id/`.
+Create new capture runs on Ubuntu under `/home/seungja/Projects/tradingview-mcp/captures/backtest/YYYY-MM-DD-run-id/`.
 Never create capture folders, screenshots, notes or audit files on the Desktop.
 Keep unfinished packs for recovery; delete completed packs only after API verification.
 
-Operate in `/Users/utsav/Projects/tradingview-mcp`. Read and follow
+Run new capture commands on `ubuntu_server_ts` using the [Ubuntu workflow](/Users/utsav/Projects/tradingview-mcp/workflows/ubuntu-capture.md). Read and follow
 [the maintained workflow](/Users/utsav/Projects/tradingview-mcp/workflows/capture-backtest-day.md).
 
 For MES/MNQ costs, follow the maintained workflow's **MES and MNQ simulated

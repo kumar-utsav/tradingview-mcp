@@ -4,9 +4,13 @@ import * as core from '../core/health.js';
 import { update } from '../core/update.js';
 
 export function registerHealthTools(server) {
+  const tunneled = process.env.TV_CDP_TUNNELED === '1';
+  const launchHint = tunneled
+    ? 'Open TradingView Desktop with CDP enabled on the client and check its SSH tunnel.'
+    : 'TradingView is not running with CDP enabled. Use the tv_launch tool to start it automatically.';
   server.tool('tv_health_check', 'Check CDP connection to TradingView and return current chart state', {}, async () => {
     try { return jsonResult(await core.healthCheck()); }
-    catch (err) { return jsonResult({ success: false, error: err.message, hint: 'TradingView is not running with CDP enabled. Use the tv_launch tool to start it automatically.' }, true); }
+    catch (err) { return jsonResult({ success: false, error: err.message, hint: launchHint }, true); }
   });
 
   server.tool('tv_discover', 'Report which known TradingView API paths are available and their methods', {}, async () => {
@@ -23,6 +27,7 @@ export function registerHealthTools(server) {
     port: z.coerce.number().optional().describe('CDP port (default 9222)'),
     kill_existing: z.coerce.boolean().optional().describe('Kill existing TradingView instances first (default true)'),
   }, async ({ port, kill_existing }) => {
+    if (tunneled) return jsonResult({ success: false, error: launchHint }, true);
     try { return jsonResult(await core.launch({ port, kill_existing })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });

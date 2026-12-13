@@ -12,7 +12,7 @@ import { getState, getVisibleRange, setSymbol } from '../src/core/chart.js';
 import { status as replayStatus } from '../src/core/replay.js';
 import { getOhlcv } from '../src/core/data.js';
 import { drawShape, getProperties, setVisualOrder } from '../src/core/drawing.js';
-import { captureJournalTradeImage, removeJournalAnnotations } from './journal-screenshot.mjs';
+import { captureJournalTradeImage, removeJournalAnnotations, showDrawingsForCapture } from './journal-screenshot.mjs';
 import { reviewTemplate, entryCandleTime, positionRR, parsePositionRRLabel, isoDate } from './journal-capture.mjs';
 
 const CHART = 'window.TradingViewApi._activeChartWidgetWV.value()';
@@ -439,14 +439,20 @@ export async function annotateSnapshot(snapshotPath, { outputDir=path.dirname(pa
   if(!Array.isArray(trades))throw Error('Journal snapshot is missing its trade list');
   if (!trades.length) {
     const date=isoDate(snapshot.date);
-    const identity=frozenChartEvidenceExpression(date,true,false);
-    const before=await evaluate(identity);
-    if(!before.last_bar)throw Error('Load the requested journal day before capturing its drawings');
-    const markings=await evaluate(snapshotExpression(CHART));
-    const capturedAt=new Date().toISOString();
-    validateMarkSnapshot(markings,before.symbol);
-    if(JSON.stringify(await evaluate(identity))!==JSON.stringify(before))
-      throw Error('Chart changed during drawings-only capture');
+    const restoreDrawingVisibility=await showDrawingsForCapture();
+    let markings,capturedAt;
+    try {
+      const identity=frozenChartEvidenceExpression(date,true,false);
+      const before=await evaluate(identity);
+      if(!before.last_bar)throw Error('Load the requested journal day before capturing its drawings');
+      markings=await evaluate(snapshotExpression(CHART));
+      capturedAt=new Date().toISOString();
+      validateMarkSnapshot(markings,before.symbol);
+      if(JSON.stringify(await evaluate(identity))!==JSON.stringify(before))
+        throw Error('Chart changed during drawings-only capture');
+    } finally {
+      await restoreDrawingVisibility();
+    }
     await fs.mkdir(outputDir,{recursive:true});
     return finishDrawingSnapshot(outputDir,{source:'journal',date,snapshot:markings,capturedAt});
   }
@@ -487,10 +493,15 @@ export async function annotateSnapshot(snapshotPath, { outputDir=path.dirname(pa
         const instrument=await evaluate(`(()=>{var i=${CHART}._chartWidget.model().mainSeries().symbolInfo();return {type:i.type,tick_size:i.minmov/i.pricescale};})()`);
         if(isFuturesJournal(trade)&&instrument.type!=='futures')throw Error('Futures chart metadata required');
         const plan=planAnnotation({...trade,instrument},candles,resolutions[0]);
-        const replay_markings=await evaluate(snapshotExpression(CHART));
-        validateMarkSnapshot(replay_markings,symbol);
-        replay_markings.captured_at=new Date().toISOString();
-        annotated.push({...await renderTrade(plan,outputDir,seenImages),replay_markings});
+        const restoreDrawingVisibility=await showDrawingsForCapture();
+        try {
+          const replay_markings=await evaluate(snapshotExpression(CHART));
+          validateMarkSnapshot(replay_markings,symbol);
+          replay_markings.captured_at=new Date().toISOString();
+          annotated.push({...await renderTrade(plan,outputDir,seenImages),replay_markings});
+        } finally {
+          await restoreDrawingVisibility();
+        }
       } catch(error) {
         skipped.push({id:trade.id,reason:error.message});
         if (error.captureUnsafe) {

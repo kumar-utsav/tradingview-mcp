@@ -1,6 +1,6 @@
 import {restoreMarks,selectMarks} from '../src/core/replay-markings.js';
 import {loadDayMarkings} from '../src/core/day-markings.js';
-import {removeJournalAnnotations} from './journal-screenshot.mjs';
+import {removeJournalAnnotations,showDrawingsForCapture} from './journal-screenshot.mjs';
 import {finishDrawingSnapshot} from './drawings-only.mjs';
 import {replayFinalRR} from '../src/core/final-rr.js';
 import {planAnnotation,renderTrade} from './journal-annotate.mjs';
@@ -75,13 +75,23 @@ export async function freezeReplayDay(date,directory,{deps={},grouping='per_entr
   directory=assertCapturePath(directory);
   const readiness=await (deps.preflight||(notesOnly?preflightNotes:preflight))('backtest');
   if(readiness?.ready!==true)throw Error('Backtest capture backend is not ready');
-  const read=deps.evaluate||evaluate,readAsync=deps.evaluateAsync||deps.evaluate||evaluateAsync,capture=deps.captureScreenshot||captureChartScreenshot;
+  const readAsync=deps.evaluateAsync||deps.evaluate||evaluateAsync;
   directory=path.resolve(directory);await fs.mkdir(path.dirname(directory),{recursive:true});await fs.mkdir(directory);
   const snapshot=await readAsync(replaySnapshotExpression);
   await write(path.join(directory,'replay-raw.json'),json(snapshot));
   const original=await (deps.captureFull|| (async()=>{const c=await getClient();return (await c.Page.captureScreenshot({format:'png'})).data;}))();
   if(!original)throw Error('Original replay screenshot was empty');
   await write(path.join(directory,'annotated-start.png'),Buffer.from(original,'base64'));
+  const restoreDrawingVisibility=await showDrawingsForCapture(readAsync);
+  try {
+    return await captureVisibleReplayDay(date,directory,{deps,grouping,notesOnly,automaticPositions,readiness,snapshot,restoreDrawingVisibility});
+  } finally {
+    await restoreDrawingVisibility();
+  }
+}
+
+async function captureVisibleReplayDay(date,directory,{deps,grouping,notesOnly,automaticPositions,readiness,snapshot,restoreDrawingVisibility}){
+  const read=deps.evaluate||evaluate,readAsync=deps.evaluateAsync||deps.evaluate||evaluateAsync,capture=deps.captureScreenshot||captureChartScreenshot;
   const evidence=await read(frozenChartEvidenceExpression(date,false,false));
   const capturedAt=new Date().toISOString();
   await write(path.join(directory,'recovery.json'),json({snapshot,evidence}));
@@ -102,6 +112,7 @@ export async function freezeReplayDay(date,directory,{deps={},grouping='per_entr
     const current=await read(frozenChartEvidenceExpression(date,true,false));
     if(json(current)!==json(evidence.identity)||json(await readAsync(replaySnapshotExpression))!==json(snapshot))
       throw Error('Chart or replay report changed during drawings-only capture');
+    await restoreDrawingVisibility();
     return finishDrawingSnapshot(directory,{source:'backtest',date,snapshot:replayMarkings,capturedAt},deps.saveDayMarkings);
   }
   const ledger=grouping==='per_entry'?ledgerByEntry(rawLedger):rawLedger;
@@ -139,8 +150,8 @@ export async function freezeReplayDay(date,directory,{deps={},grouping='per_entr
     }
   }
   let images;
+  await unchanged();
   try {
-    await unchanged();
     if(archivedOnly.length){
       const present=selectMarks(evidence.drawings.map(d=>({...d,replayOwned:false})));
       markingIds=await readAsync(`(()=>{const chart=window.TradingViewApi._activeChartWidgetWV.value();
@@ -182,6 +193,7 @@ export async function freezeReplayDay(date,directory,{deps={},grouping='per_entr
   const ready={date,capture_kind:'replay_fills',...(notesOnly?{notes_only:true}:{questionnaire_version:1}),chart_released:true,visual_review_required:true,
     trade_count:ledger.trade_count,fill_count:ledger.fill_count,matched_row_count:ledger.matched_row_count,net_pnl:ledger.net_pnl,
     ingestion_complete:false,publication_status:'awaiting_review_and_backend_readiness',sealed_file_hashes:hashes,directory};
+  await restoreDrawingVisibility();
   await write(path.join(directory,'chart-ready.json'),json(ready));return ready;
 }
 

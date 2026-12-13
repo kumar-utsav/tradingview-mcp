@@ -9,6 +9,47 @@ import { removeOne } from '../src/core/drawing.js';
 const CHART = 'window.TradingViewApi._activeChartWidgetWV.value()';
 const PNG_SIGNATURE = Buffer.from([137,80,78,71,13,10,26,10]);
 
+export async function setAllDrawingsVisible(visible) {
+  const currentLabel = visible ? 'Show all drawings' : 'Hide all drawings';
+  const nextLabel = visible ? 'Hide all drawings' : 'Show all drawings';
+  const button = document.querySelector(`button[aria-label="${currentLabel}"]`);
+  if (!button) {
+    return document.querySelector(`button[aria-label="${nextLabel}"]`) ? 'unchanged' : 'unavailable';
+  }
+  button.click();
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (document.querySelector(`button[aria-label="${nextLabel}"]`)) {
+      // When drawings become visible, TradingView resolves their chart points asynchronously.
+      if (visible) await new Promise(resolve => setTimeout(resolve, 250));
+      return 'changed';
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  throw Error(`TradingView did not confirm "${nextLabel}" after toggling drawing visibility`);
+}
+
+export async function showDrawingsForCapture(read = evaluateAsync) {
+  const toggle = visible => read(`(${setAllDrawingsVisible})(${visible})`);
+  try {
+    if (await toggle(true) !== 'changed') return async () => {};
+    let restored = false;
+    return async () => {
+      if (restored) return;
+      try {
+        const result = await toggle(false);
+        if (result !== 'changed' && result !== 'unchanged') throw Error('Could not verify restored drawing visibility');
+        restored = true;
+      } catch (error) {
+        error.captureUnsafe = true;
+        throw error;
+      }
+    };
+  } catch (error) {
+    error.captureUnsafe = true;
+    throw error;
+  }
+}
+
 async function screenshotBytes() {
   const bounds = await evaluate(activeChartBoundsExpression);
   if (!bounds || !(bounds.width > 0 && bounds.height > 0)) throw Error('Active chart screenshot bounds unavailable');
