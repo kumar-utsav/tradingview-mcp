@@ -1,7 +1,7 @@
 /* global window, document, localStorage, crypto */
 
 // Self-contained function serialized into TradingView tabs over CDP.
-// Renders a compact draggable status pill + Option+Click cursor order menu
+// Renders a compact draggable status pill + Shift+Option+Click cursor order menu
 // that delegates all order capture and submission to window.__tvOrderButtons.
 export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}) {
   if (!document.body) {
@@ -14,10 +14,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   document.getElementById('tv-order-hud-style')?.remove();
 
   const STORAGE_POS = 'tv-order-hud-pos-v1';
-  const STORAGE_QTY = 'tv-order-hud-qty-v1';
   const sortedQtys = [...quantities].sort((a, b) => a - b);
-  let selectedQty = Number(localStorage.getItem(STORAGE_QTY));
-  if (!sortedQtys.includes(selectedQty)) selectedQty = sortedQtys[0] || 1;
   let liveLocked = options.lockLive === true;
   let toastTimer = null;
   let activeMenu = null;
@@ -56,7 +53,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     #tv-order-hud-toast.ok { border-color: rgba(8, 153, 129, 0.7); }
     #tv-order-hud-toast.err { border-color: rgba(242, 54, 69, 0.8); color: #ff8a93; }
     #tv-order-hud-menu {
-      position: fixed; z-index: 999999; min-width: 230px; padding: 8px;
+      position: fixed; z-index: 999999; min-width: 280px; padding: 9px 10px;
       background: rgba(19, 23, 34, 0.97); border: 1px solid rgba(120, 123, 134, 0.45);
       border-radius: 9px; box-shadow: 0 10px 30px rgba(0,0,0,0.6);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -64,20 +61,30 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     }
     .tv-hud-menu-hdr {
       display: flex; justify-content: space-between; align-items: center; gap: 8px;
-      padding-bottom: 6px; margin-bottom: 6px; border-bottom: 1px solid rgba(120,123,134,0.25);
-      font-size: 11px; color: #9598a1;
+      padding-bottom: 6px; margin-bottom: 7px; border-bottom: 1px solid rgba(120,123,134,0.25);
+      font-size: 11px; font-weight: 600; color: #b2b5be;
     }
-    .tv-hud-menu-grid { display: grid; grid-template-columns: 1fr; gap: 5px; }
+    .tv-hud-section { margin-bottom: 8px; }
+    .tv-hud-section:last-child { margin-bottom: 0; }
+    .tv-hud-section-title {
+      font-size: 10px; font-weight: 700; letter-spacing: 0.6px; text-transform: uppercase;
+      color: #787b86; margin-bottom: 5px;
+    }
+    .tv-hud-order-group { margin-bottom: 6px; }
+    .tv-hud-order-group:last-child { margin-bottom: 0; }
+    .tv-hud-order-meta {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 10.5px; color: #9598a1; margin-bottom: 3px; font-variant-numeric: tabular-nums;
+    }
+    .tv-hud-qty-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
     .tv-hud-order-btn {
-      display: flex; justify-content: space-between; align-items: center; gap: 10px;
-      width: 100%; padding: 6px 9px; border-radius: 6px; border: 1px solid transparent;
-      font-size: 12px; font-weight: 600; cursor: pointer; text-align: left;
+      padding: 5px 4px; border-radius: 5px; border: 1px solid transparent;
+      font-size: 11px; font-weight: 600; cursor: pointer; text-align: center; white-space: nowrap;
     }
     .tv-hud-order-btn.buy { background: rgba(8, 153, 129, 0.18); border-color: rgba(8, 153, 129, 0.5); color: #26d0b1; }
     .tv-hud-order-btn.buy:hover { background: #089981; color: #fff; }
     .tv-hud-order-btn.sell { background: rgba(242, 54, 69, 0.18); border-color: rgba(242, 54, 69, 0.5); color: #ff6b78; }
     .tv-hud-order-btn.sell:hover { background: #f23645; color: #fff; }
-    .tv-hud-order-sub { font-size: 10.5px; font-weight: 500; opacity: 0.9; font-variant-numeric: tabular-nums; }
   `;
   document.head.appendChild(style);
 
@@ -221,7 +228,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     api.setPointer?.(clientX, clientY);
     const previews = {};
     try {
-      for (const [side, type] of [['buy', 'stop'], ['buy', 'limit'], ['sell', 'limit'], ['sell', 'stop']]) {
+      for (const [side, type] of [['buy', 'stop'], ['sell', 'stop'], ['buy', 'limit'], ['sell', 'limit']]) {
         previews[`${side}-${type}`] = api.capture(true, side, type);
       }
     } catch (err) {
@@ -239,64 +246,85 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     titleSpan.textContent = sample.priceSource === 'candle'
       ? `${shortSym} · Candle`
       : `${shortSym} · @ ${fmt(sample.price)}`;
-    const menuQtyWrap = document.createElement('div');
-    menuQtyWrap.style.display = 'flex';
-    menuQtyWrap.style.gap = '3px';
-    const menuQtyBtns = sortedQtys.map(q => {
-      const b = document.createElement('button');
-      b.className = 'tv-hud-btn' + (q === selectedQty ? ' active' : '');
-      b.textContent = String(q);
-      b.addEventListener('click', ev => {
-        ev.stopPropagation();
-        selectedQty = q;
-        try { localStorage.setItem(STORAGE_QTY, String(q)); } catch { /* ignore */ }
-        menuQtyBtns.forEach(btn => btn.classList.toggle('active', Number(btn.textContent) === selectedQty));
-      });
-      menuQtyWrap.appendChild(b);
-      return b;
-    });
-    hdr.append(titleSpan, menuQtyWrap);
+    const escHint = document.createElement('span');
+    escHint.textContent = 'ESC to close';
+    escHint.style.fontWeight = '400';
+    escHint.style.color = '#787b86';
+    hdr.append(titleSpan, escHint);
+    menu.appendChild(hdr);
 
-    const grid = document.createElement('div');
-    grid.className = 'tv-hud-menu-grid';
-    const items = [
-      { key: 'buy-stop', side: 'buy', type: 'stop', title: 'Buy Stop', cls: 'buy' },
-      { key: 'buy-limit', side: 'buy', type: 'limit', title: 'Buy Limit', cls: 'buy' },
-      { key: 'sell-limit', side: 'sell', type: 'limit', title: 'Sell Limit', cls: 'sell' },
-      { key: 'sell-stop', side: 'sell', type: 'stop', title: 'Sell Stop', cls: 'sell' },
+    const sections = [
+      {
+        title: 'Stop (Entry + SL)',
+        rows: [
+          { key: 'buy-stop', side: 'buy', type: 'stop', prefix: 'Buy', label: 'Buy Stop', cls: 'buy' },
+          { key: 'sell-stop', side: 'sell', type: 'stop', prefix: 'Sell', label: 'Sell Stop', cls: 'sell' },
+        ],
+      },
+      {
+        title: 'Limit',
+        rows: [
+          { key: 'buy-limit', side: 'buy', type: 'limit', prefix: 'Buy', label: 'Buy Limit', cls: 'buy' },
+          { key: 'sell-limit', side: 'sell', type: 'limit', prefix: 'Sell', label: 'Sell Limit', cls: 'sell' },
+        ],
+      },
     ];
-    for (const item of items) {
-      const cap = previews[item.key];
-      const btn = document.createElement('button');
-      btn.className = `tv-hud-order-btn ${item.cls}`;
-      const left = document.createElement('span');
-      left.textContent = item.title;
-      const right = document.createElement('span');
-      right.className = 'tv-hud-order-sub';
-      right.textContent = cap.stopLoss !== undefined
-        ? `${fmt(cap.price)} · SL ${fmt(cap.stopLoss)}`
-        : `${fmt(cap.price)}`;
-      btn.append(left, right);
-      btn.addEventListener('click', ev => {
-        ev.stopPropagation();
-        closeMenu();
-        api.submit({
-          id: crypto.randomUUID(),
-          side: item.side,
-          type: item.type,
-          quantity: selectedQty,
-          ...cap,
-          capturedAt: Date.now(),
-          liveLocked,
-        });
-      });
-      grid.appendChild(btn);
+
+    for (const sec of sections) {
+      const secEl = document.createElement('div');
+      secEl.className = 'tv-hud-section';
+      const secTitle = document.createElement('div');
+      secTitle.className = 'tv-hud-section-title';
+      secTitle.textContent = sec.title;
+      secEl.appendChild(secTitle);
+
+      for (const row of sec.rows) {
+        const cap = previews[row.key];
+        const group = document.createElement('div');
+        group.className = 'tv-hud-order-group';
+
+        const meta = document.createElement('div');
+        meta.className = 'tv-hud-order-meta';
+        const left = document.createElement('span');
+        left.textContent = row.label;
+        const right = document.createElement('span');
+        right.textContent = cap.stopLoss !== undefined
+          ? `${fmt(cap.price)} · SL ${fmt(cap.stopLoss)}`
+          : `${fmt(cap.price)}`;
+        meta.append(left, right);
+
+        const grid = document.createElement('div');
+        grid.className = 'tv-hud-qty-grid';
+        for (const qty of sortedQtys) {
+          const btn = document.createElement('button');
+          btn.className = `tv-hud-order-btn ${row.cls}`;
+          btn.textContent = `${row.prefix} ${qty}`;
+          btn.addEventListener('click', ev => {
+            ev.stopPropagation();
+            closeMenu();
+            api.submit({
+              id: crypto.randomUUID(),
+              side: row.side,
+              type: row.type,
+              quantity: qty,
+              ...cap,
+              capturedAt: Date.now(),
+              liveLocked,
+            });
+          });
+          grid.appendChild(btn);
+        }
+
+        group.append(meta, grid);
+        secEl.appendChild(group);
+      }
+
+      menu.appendChild(secEl);
     }
 
-    menu.append(hdr, grid);
     document.body.appendChild(menu);
-    const mw = menu.offsetWidth || 240;
-    const mh = menu.offsetHeight || 190;
+    const mw = menu.offsetWidth || 290;
+    const mh = menu.offsetHeight || 260;
     const left = Math.max(8, Math.min(window.innerWidth - mw - 8, clientX + 10));
     const top = Math.max(8, Math.min(window.innerHeight - mh - 8, clientY + 10));
     menu.style.left = left + 'px';
