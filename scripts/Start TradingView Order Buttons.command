@@ -15,7 +15,12 @@ if [[ ! -x "$task_node" ]]; then
   exit 1
 fi
 if (( $# == 0 )); then
-  set -- --connected
+  if status_out="$("$task_node" "$task_root/scripts/order-buttons.mjs" status 2>/dev/null)" && [[ "$status_out" == *'"mode": "auto"'* ]]; then
+    print 'TradingView always-on order shortcuts are already running:'
+    print "$status_out"
+    exit 0
+  fi
+  set -- --auto
 fi
-print 'TradingView order shortcuts: orders go to the connected account. Live accounts use real money.'
+print 'TradingView order shortcuts: orders go to the active tab'\''s connected account. Live accounts use real money.'
 exec "$task_node" "$task_root/scripts/order-buttons.mjs" start "$@"

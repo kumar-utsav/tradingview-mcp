@@ -104,9 +104,35 @@ to TradingView unless its profile is configured that way.
   never guessed.
 - No custom chart banners are shown. Details and errors appear in the terminal.
 
+## Always-on mode & On-chart HUD (`--auto`)
+
+To keep order shortcuts running continuously across TradingView restarts, tab switches, layout changes, and symbol changes — and to place orders without a Stream Deck:
+
+```sh
+# Install macOS LaunchAgent (auto-starts at login and stays running)
+node scripts/order-buttons.mjs install-daemon
+
+# Check status (lists attached chart tabs)
+node scripts/order-buttons.mjs status
+
+# Uninstall LaunchAgent
+node scripts/order-buttons.mjs uninstall-daemon
+```
+
+In `--auto` mode:
+- **Stream Deck shortcuts (`F13`/`F16`/`F17`/`F18`/`F19`) work unchanged** on every open TradingView chart tab.
+- **No-Stream-Deck on-chart HUD**: a compact draggable status pill shows the active broker/account (`REPLAY`, `PAPER`, or `LIVE` with a one-click **Locked/Armed** toggle) and a one-click **`Cancel All`** button.
+- **Option+Click (`⌥+Click`) cursor menu**: Option+Click any candle (or empty price level) to open a quick order menu right at the cursor with live entry and stop-loss previews for `Buy Stop`, `Buy Limit`, `Sell Limit`, and `Sell Stop`.
+- Pass `--no-hud` to disable the on-chart HUD or `--lock-live` to start with live accounts locked until unlocked in the pill.
+- All legacy single-tab pinned modes (`--connected`, `--paper`, `--replay`, `--live-*`, `--demo-*`, `--dry-run-*`) remain supported.
+
 ## CLI
 
 ```sh
+node scripts/order-buttons.mjs install-daemon
+node scripts/order-buttons.mjs uninstall-daemon
+node scripts/order-buttons.mjs serve --auto
+node scripts/order-buttons.mjs start --auto
 node scripts/order-buttons.mjs serve --connected
 node scripts/order-buttons.mjs start --connected
 node scripts/order-buttons.mjs status

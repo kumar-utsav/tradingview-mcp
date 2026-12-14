@@ -38,7 +38,8 @@ export async function runOrder(request, policy, client) {
 // Keep self-contained: this function is serialized into the connected chart.
 export async function orderInPage(request, policy) {
   const started = performance.now();
-  if (!['paper', 'replay', 'dry-run', 'live', 'broker-demo', 'connected'].includes(policy.mode)) throw new Error('Unknown execution mode');
+  const isAuto = policy.mode === 'auto';
+  if (!['paper', 'replay', 'dry-run', 'live', 'broker-demo', 'connected', 'auto'].includes(policy.mode)) throw new Error('Unknown execution mode');
   if (request.action !== 'cancel-all' && (!Number.isSafeInteger(request.quantity) || request.quantity < 1 || !Number.isFinite(request.price))) throw new Error('Invalid quantity or price');
   if (request.action !== 'cancel-all' && (!['buy', 'sell'].includes(request.side) || !['limit', 'stop'].includes(request.type))) throw new Error('Unsupported order type');
   if (!Number.isFinite(request.capturedAt) || Date.now() - request.capturedAt > 5000 || request.capturedAt > Date.now() + 1000) throw new Error('Captured price expired; move the pointer and press again');
@@ -47,19 +48,24 @@ export async function orderInPage(request, policy) {
   if (!broker) throw new Error('No connected broker');
   const identity = () => ({ id: broker.metainfo().id, title: broker.metainfo().title, account: String(broker.currentAccount()), accountType: broker.currentAccountType() });
   const original = identity();
+  const expectedBrokerId = isAuto ? request.brokerId : policy.brokerId;
+  const expectedBroker = isAuto ? request.broker : policy.broker;
+  const expectedAccount = isAuto ? request.account : policy.account;
+  const expectedAccountType = isAuto ? request.accountType : policy.accountType;
+  const expectedReplaySession = isAuto ? request.replaySession : policy.replaySession;
   const replayApi = window.TradingViewApi._replayApi || (original.id === 'REPLAYBROKER' ? (await window.TradingViewApi._loadReplayController?.())?.controller : null);
-  const replayDestination = policy.mode === 'replay' || (policy.mode === 'connected' && policy.brokerId === 'REPLAYBROKER');
+  const replayDestination = policy.mode === 'replay' || ((policy.mode === 'connected' || isAuto) && expectedBrokerId === 'REPLAYBROKER');
   const assertDestination = () => {
     const current = identity();
-    if ((policy.brokerId && current.id !== policy.brokerId) || (policy.accountType && current.accountType !== policy.accountType)) throw new Error('Broker identity or account type changed');
+    if ((expectedBrokerId && current.id !== expectedBrokerId) || (expectedAccountType && current.accountType !== expectedAccountType)) throw new Error('Broker identity or account type changed');
     if (trading.activeBroker() !== broker || !broker.isConnected() || current.id !== original.id || current.account !== original.account) throw new Error('Broker or account changed');
-    if (current.title !== policy.broker || current.account !== policy.account) throw new Error('Connected broker/account does not match the configured destination');
+    if (current.title !== expectedBroker || current.account !== expectedAccount) throw new Error('Connected broker/account does not match the configured destination');
     const replay = trading.isInReplay();
     const inReplay = typeof replay?.value === 'function' ? replay.value() : replay;
-    if (policy.mode === 'connected') {
+    if (policy.mode === 'connected' || isAuto) {
       const names = { Paper: ['Paper Trading'], REPLAYBROKER: ['Replay Broker', 'Replay Trading'], WEBULL: ['Webull'], TRADESTATION: ['TradeStation'] };
-      if (!policy.brokerId || !policy.accountType || !names[current.id]?.includes(current.title) || !['demo', 'live'].includes(current.accountType)) throw new Error('Unsupported connected broker/account');
-      if (current.accountType === 'live' && policy.allowLive !== true) throw new Error('Live submission has not been explicitly enabled');
+      if (!expectedBrokerId || !expectedAccountType || !names[current.id]?.includes(current.title) || !['demo', 'live'].includes(current.accountType)) throw new Error('Unsupported connected broker/account');
+      if (current.accountType === 'live' && (request.liveLocked === true || (policy.allowLive !== true && request.liveArmed !== true))) throw new Error('Live submission has not been explicitly enabled');
       if (['Paper', 'REPLAYBROKER'].includes(current.id) && current.accountType !== 'demo') throw new Error('Simulator account required');
     }
     if (replayDestination) {
@@ -69,7 +75,7 @@ export async function orderInPage(request, policy) {
       const replayTime = api?.currentDate?.() ?? api?.replayCurrentDate?.();
       const date = typeof replayTime?.value === 'function' ? replayTime.value() : replayTime;
       if (!(typeof started?.value === 'function' ? started.value() : started) || !Number.isFinite(date)) throw new Error('Start Replay before placing replay orders');
-      if (!policy.replaySession || broker.sessionId() !== policy.replaySession || request.replaySession !== policy.replaySession) throw new Error('Replay session changed; restart the Replay order service');
+      if (!expectedReplaySession || broker.sessionId() !== expectedReplaySession || request.replaySession !== expectedReplaySession) throw new Error('Replay session changed; restart the Replay order service');
       if (!Number.isFinite(request.replayTime) || date < request.replayTime) throw new Error('Replay was rewound after this press; nothing submitted');
     } else if (inReplay) throw new Error('Replay is active; start the service in Replay mode');
     if (policy.mode === 'paper' && (current.id !== 'Paper' || current.accountType !== 'demo')) throw new Error('Paper mode requires the Paper Trading simulator');
@@ -93,6 +99,11 @@ export async function orderInPage(request, policy) {
       const chart = widgets.find(w => String(w.model().id()) === String(report.hostId));
       if (!chart) throw new Error('Replay order report has an unknown chart host; restart the order service');
       const chartSymbol = chart.model().mainSeries().symbol();
+      if (isAuto) {
+        const resolved = await trading.getActualSymbol(chartSymbol);
+        if (!resolved?.symbol) throw new Error('Replay order report contract could not be resolved');
+        return { ...report, symbol: resolved.symbol };
+      }
       const pinned = policy.charts?.length
         ? policy.charts.find(item => item.id === String(chart.id()) && item.chartSymbol === chartSymbol)
         : chartSymbol === request.chartSymbol ? { symbol: policy.symbol } : null;
@@ -151,13 +162,15 @@ export async function orderInPage(request, policy) {
   };
   const chartSymbol = readChartSymbol();
   if (chartSymbol !== request.chartSymbol) throw new Error('Chart changed after the key press');
-  const registered = policy.charts?.length
-    ? policy.charts.find(chart => chart.chartSymbol === chartSymbol && (!request.chartId || chart.id === request.chartId))
-    : { symbol: policy.symbol };
-  if (!registered) throw new Error('Chart was not registered at startup; restart the order service');
   const resolved = await trading.getActualSymbol(chartSymbol);
   const symbol = resolved.symbol;
-  if (symbol !== registered.symbol) throw new Error('Tradable symbol changed: ' + symbol);
+  if (!isAuto) {
+    const registered = policy.charts?.length
+      ? policy.charts.find(chart => chart.chartSymbol === chartSymbol && (!request.chartId || chart.id === request.chartId))
+      : { symbol: policy.symbol };
+    if (!registered) throw new Error('Chart was not registered at startup; restart the order service');
+    if (symbol !== registered.symbol) throw new Error('Tradable symbol changed: ' + symbol);
+  } else if (!symbol) throw new Error('Tradable symbol unavailable for ' + chartSymbol);
   const [info, quotes] = await Promise.all([broker.symbolInfo(symbol), broker.quotesSnapshot(symbol)]);
   const tick = info.minTick;
   if (!Number.isFinite(tick) || tick <= 0 || info.variableMinTick) throw new Error('Unsupported or missing tick size');

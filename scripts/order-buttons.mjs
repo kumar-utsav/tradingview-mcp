@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { ensureOrderConnection, startOrderServiceInBackground } from '../src/core/order-startup.js';
 import { installReplayOrderSymbols } from '../src/core/replay-order-symbols.js';
+import { installOrderHud } from '../src/core/order-hud.js';
+import { installDaemon, uninstallDaemon } from '../src/core/order-daemon.js';
 import { randomUUID } from 'node:crypto';
 import CDP from 'chrome-remote-interface';
 import { evaluate, evaluateAsync, disconnect, reconnectTo, CDP_HOST, CDP_PORT } from '../src/connection.js';
@@ -20,6 +22,7 @@ export function installKeys(mode, quantities, ownerId, brokerLabel) {
   document.getElementById('tv-order-buttons-status')?.remove();
   document.getElementById('tv-order-preview-status')?.remove();
   let pointer = null;
+  let liveLocked = false;
   const onMove = event => { if (event.isTrusted) pointer = { x: event.clientX, y: event.clientY }; };
   const clearPointer = () => { pointer = null; };
   document.addEventListener('pointermove', onMove, true);
@@ -31,7 +34,7 @@ export function installKeys(mode, quantities, ownerId, brokerLabel) {
     outbox.push(message);
   };
   const feedback = text => enqueue({ feedback: text });
-  feedback(mode === 'replay' ? 'REPLAY TRADING · historical simulated orders enabled' : mode === 'paper' ? 'PAPER TRADING · independent simulated orders enabled' : mode === 'connected' ? `${brokerLabel} · connected-account order shortcuts enabled` : mode === 'live' ? `LIVE ${brokerLabel} · real order submission enabled` : mode === 'broker-demo' ? `${brokerLabel} DEMO · simulated orders enabled` : `${brokerLabel} DRY RUN · nothing will be submitted`);
+  feedback(mode === 'auto' ? 'AUTO ORDER SHORTCUTS · active on all charts' : mode === 'replay' ? 'REPLAY TRADING · historical simulated orders enabled' : mode === 'paper' ? 'PAPER TRADING · independent simulated orders enabled' : mode === 'connected' ? `${brokerLabel} · connected-account order shortcuts enabled` : mode === 'live' ? `LIVE ${brokerLabel} · real order submission enabled` : mode === 'broker-demo' ? `${brokerLabel} DEMO · simulated orders enabled` : `${brokerLabel} DRY RUN · nothing will be submitted`);
   const capture = (requirePrice = true, side, type) => {
     if (!document.hasFocus() || document.visibilityState !== 'visible') throw new Error('Focus the connected TradingView tab');
     const trading = window.TradingViewApi?._tradingService?.trading();
@@ -80,11 +83,20 @@ export function installKeys(mode, quantities, ownerId, brokerLabel) {
         }
       }
     }
-    const broker = trading.activeBroker();
+    const broker = trading?.activeBroker?.();
+    if (mode === 'auto' && !broker?.isConnected?.()) throw new Error('Connect a broker on this tab first');
+    const meta = broker?.metainfo?.();
     const replayApi = window.TradingViewApi._replayApi || window.__tvOrderReplayController;
     const replayTime = replayApi?.currentDate?.() ?? replayApi?.replayCurrentDate?.();
-    return { price, chartId, priceSource, ...(candle ? { candle } : {}), ...(stopLoss !== undefined ? { stopLoss } : {}), capturedAt: Date.now(), chartSymbol,
-      ...(broker.metainfo().id === 'REPLAYBROKER' ? { replaySession: broker.sessionId(), replayTime: typeof replayTime?.value === 'function' ? replayTime.value() : replayTime } : {}) };
+    const autoMeta = mode === 'auto' ? {
+      brokerId: meta?.id,
+      broker: meta?.title,
+      account: broker?.currentAccount ? String(broker.currentAccount()) : undefined,
+      accountType: broker?.currentAccountType?.(),
+      liveLocked,
+    } : {};
+    return { price, chartId, priceSource, ...(candle ? { candle } : {}), ...(stopLoss !== undefined ? { stopLoss } : {}), capturedAt: Date.now(), chartSymbol, ...autoMeta,
+      ...(meta?.id === 'REPLAYBROKER' ? { replaySession: broker.sessionId(), replayTime: typeof replayTime?.value === 'function' ? replayTime.value() : replayTime } : {}) };
   };
   const onKey = e => {
     // F14/F15 can be intercepted before reaching Electron on macOS.
@@ -106,7 +118,17 @@ export function installKeys(mode, quantities, ownerId, brokerLabel) {
     } catch (error) { feedback(error.message); }
   };
   document.addEventListener('keydown', onKey, true);
-  window.__tvOrderButtons = { ownerId, drain: () => outbox.splice(0), feedback, capture, dispose: () => { document.removeEventListener('keydown', onKey, true); document.removeEventListener('pointermove', onMove, true); document.removeEventListener('pointerleave', clearPointer); window.removeEventListener('blur', clearPointer); } };
+  window.__tvOrderButtons = {
+    ownerId,
+    drain: () => outbox.splice(0),
+    feedback,
+    capture,
+    submit: request => enqueue({ request }),
+    setPointer: (x, y) => { pointer = { x, y }; },
+    getLiveLocked: () => liveLocked,
+    setLiveLocked: locked => { liveLocked = !!locked; },
+    dispose: () => { document.removeEventListener('keydown', onKey, true); document.removeEventListener('pointermove', onMove, true); document.removeEventListener('pointerleave', clearPointer); window.removeEventListener('blur', clearPointer); },
+  };
 }
 
 export async function sessionSnapshot(client = null) {
@@ -312,6 +334,234 @@ export async function serve({ mode, allowLive = false, quantities = [4, 3, 2, 1]
   return server;
 }
 
+async function claimOrderSocket() {
+  try {
+    const entry = await lstat(socketPath);
+    if (!entry.isSocket() || entry.uid !== process.getuid()) throw new Error('Refusing to replace unrelated socket-path contents');
+    try {
+      const reply = await send({ action: 'stop' });
+      if (!reply.stopping) throw new Error('Existing service does not support automatic replacement; stop it once with Control+C');
+      const deadline = Date.now() + 20000;
+      while (true) {
+        try { await lstat(socketPath); }
+        catch (error) { if (error.code === 'ENOENT') break; throw error; }
+        if (Date.now() >= deadline) throw new Error('Previous service is still shutting down; new service was not started');
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    } catch (error) {
+      if (error.code !== 'ECONNREFUSED') throw error;
+      await unlink(socketPath);
+    }
+  } catch (e) { if (e.code !== 'ENOENT') throw e; }
+}
+
+/** Always-on multi-tab daemon: auto-attaches to all TradingView chart tabs and survives restarts. */
+export async function serveAuto({ allowLive = true, lockLive = false, quantities = [4, 3, 2, 1], hud = true, ports = null } = {}) {
+  const cdpPorts = (ports && ports.length ? ports : (process.env.TV_ORDER_CDP_PORTS ? process.env.TV_ORDER_CDP_PORTS.split(',').map(Number) : [CDP_PORT])).filter(p => Number.isSafeInteger(p) && p > 0);
+  if (!cdpPorts.length) cdpPorts.push(CDP_PORT);
+  if (quantities.length !== 4 || quantities.some(qty => !Number.isSafeInteger(qty) || qty < 1)) throw new Error('--sizes requires four positive whole numbers');
+  await claimOrderSocket();
+  const queue = new OrderButtonQueue();
+  const history = [];
+  const tabs = new Map();
+  let stopping = false;
+  let discovering = false;
+  const ownerId = randomUUID();
+  const policy = { mode: 'auto', allowLive };
+  const display = text => console.log(JSON.stringify({ event: 'order-buttons', mode: 'auto', message: text }));
+
+  const source = [
+    `(${installKeys.toString()})('auto',${JSON.stringify(quantities)},${JSON.stringify(ownerId)},'Auto')`,
+    `(${installReplayOrderSymbols.toString()})(${JSON.stringify(ownerId)},{mode:'auto'})`,
+    hud ? `(${installOrderHud.toString()})(${JSON.stringify(ownerId)},${JSON.stringify(quantities)},${JSON.stringify({ lockLive })})` : '',
+  ].filter(Boolean).join(';');
+
+  const notifyTab = (tab, text, kind = 'ok') => {
+    display(text);
+    if (hud && tab?.client) {
+      tab.client.Runtime.evaluate({ expression: `window.__tvOrderHud?.toast(${JSON.stringify(text)},${JSON.stringify(kind)})`, returnByValue: true }).catch(() => {});
+    }
+  };
+
+  const execute = async (request, tab) => {
+    if (stopping) throw new Error('Order button service is stopping');
+    if (!tab?.connected || !tab.lastPollAt || Date.now() - tab.lastPollAt > 2000) throw new Error('Chart link is disconnected; wait for reconnection');
+    validateOrderRequest(request);
+    if (typeof request.id !== 'string' || !request.id || request.id.length > 100) throw new Error('Missing request ID');
+    return queue.enqueue(request, async frozen => {
+      if (stopping) throw new Error('Service replaced; queued order was not submitted');
+      const result = await runOrder(frozen, policy, tab.client);
+      history.push(result);
+      if (history.length > 32) history.shift();
+      if (result.action === 'cancel-all') {
+        const msg = result.uncertain ? 'CHECK ORDERS · ' + result.error : `CANCEL ALL · ${result.cancelled} cancelled · ${result.remaining} remaining · ${result.filledDuringCancel} filled`;
+        notifyTab(tab, msg, result.uncertain ? 'err' : 'ok');
+        return result;
+      }
+      const summary = `${result.side} ${result.type} ${result.quantity} @ ${result.price}${result.stopLoss !== undefined ? ` · SL ${result.stopLoss}` : ''} · ${result.symbol}`;
+      const isErr = !!(result.uncertain || result.error);
+      const msg = result.uncertain ? 'CHECK ORDERS · ' + result.error : result.error ? 'REJECTED · ' + result.error : `${result.broker || 'ORDER'} · ${summary} · ${result.status === 2 ? 'FILLED' : 'working'} · ${Math.round(result.totalMs)} ms`;
+      notifyTab(tab, msg, isErr ? 'err' : 'ok');
+      return result;
+    });
+  };
+
+  const detachTab = async (id, disposeInPage = false) => {
+    const tab = tabs.get(id);
+    if (!tab) return;
+    tabs.delete(id);
+    if (disposeInPage && tab.client) {
+      await evaluateOrderPage(tab.client, `if(window.__tvOrderButtons?.ownerId===${JSON.stringify(ownerId)}){window.__tvOrderButtons.dispose();delete window.__tvOrderButtons}`).catch(() => {});
+      await evaluateOrderPage(tab.client, `if(window.__tvOrderReplaySymbols?.ownerId===${JSON.stringify(ownerId)})window.__tvOrderReplaySymbols.dispose()`).catch(() => {});
+      await evaluateOrderPage(tab.client, `if(window.__tvOrderHud?.ownerId===${JSON.stringify(ownerId)})window.__tvOrderHud.dispose()`).catch(() => {});
+      if (tab.installedId) await tab.client.Page.removeScriptToEvaluateOnNewDocument({ identifier: tab.installedId }).catch(() => {});
+    }
+    await tab.client?.close().catch(() => {});
+  };
+
+  const attachTab = async (target, port) => {
+    const key = `${port}:${target.id}`;
+    if (tabs.has(key) || stopping) return;
+    let client;
+    try {
+      client = await CDP({ host: CDP_HOST, port, target: target.id });
+      const installed = await client.Page.addScriptToEvaluateOnNewDocument({ source });
+      await evaluateOrderPage(client, source);
+      await sessionSnapshot(client).catch(() => {});
+      tabs.set(key, { key, id: target.id, port, title: target.title, url: target.url, client, installedId: installed.identifier, polling: false, connected: true, lastPollAt: Date.now(), error: null });
+      display(`Attached to chart tab ${target.id} on port ${port} (${target.title || target.url})`);
+    } catch {
+      await client?.close().catch(() => {});
+    }
+  };
+
+  const discover = async () => {
+    if (discovering || stopping) return;
+    discovering = true;
+    try {
+      for (const port of cdpPorts) {
+        try {
+          const targets = await CDP.List({ host: CDP_HOST, port });
+          const chartTargets = targets.filter(t => t.type === 'page' && /tradingview\.com\/chart/i.test(t.url));
+          const liveKeys = new Set(chartTargets.map(t => `${port}:${t.id}`));
+          for (const [key, tab] of [...tabs.entries()]) {
+            if (tab.port === port && !liveKeys.has(key)) await detachTab(key, false);
+          }
+          for (const target of chartTargets) {
+            if (!tabs.has(`${port}:${target.id}`)) await attachTab(target, port);
+          }
+        } catch {
+          for (const [key, tab] of [...tabs.entries()]) {
+            if (tab.port === port) await detachTab(key, false);
+          }
+        }
+      }
+    } finally {
+      discovering = false;
+    }
+  };
+
+  const pollTab = async tab => {
+    if (tab.polling || stopping) return;
+    tab.polling = true;
+    try {
+      const checkExpr = `(()=>{const k=window.__tvOrderButtons;const h=${hud ? `window.__tvOrderHud?.ownerId===${JSON.stringify(ownerId)}` : 'true'};const b=window.TradingViewApi?._tradingService?.trading()?.activeBroker();const inReplay=b?.metainfo?.().id==='REPLAYBROKER';const r=!inReplay||(window.__tvOrderReplaySymbols?.ownerId===${JSON.stringify(ownerId)}&&window.__tvOrderReplaySymbols.isCurrent());return k?.ownerId===${JSON.stringify(ownerId)}&&h&&r?{installed:true,messages:k.drain()}:{installed:false}})()`;
+      const response = await tab.client.Runtime.evaluate({ expression: checkExpr, returnByValue: true });
+      if (response.exceptionDetails || !response.result?.value) throw new Error('Chart outbox unavailable');
+      tab.connected = true; tab.lastPollAt = Date.now(); tab.error = null;
+      if (!response.result.value.installed) {
+        await sessionSnapshot(tab.client).catch(() => {});
+        await tab.client.Runtime.evaluate({ expression: source, returnByValue: true });
+      } else {
+        for (const message of response.result.value.messages) {
+          if (typeof message.feedback === 'string') display(message.feedback.slice(0, 1000));
+          else if (message.request) {
+            void execute(message.request, tab).catch(error => {
+              const clean = error.message.split('\n')[0].replace(/^JS evaluation error: Error: /, '');
+              notifyTab(tab, 'NOT SENT · ' + clean, 'err');
+            });
+          }
+        }
+      }
+    } catch {
+      await detachTab(tab.key, false);
+    } finally {
+      tab.polling = false;
+    }
+  };
+
+  const handle = async message => {
+    if (message.action === 'stop') {
+      stopping = true;
+      setTimeout(() => { void shutdown(); }, 25);
+      return { stopping: true };
+    }
+    if (message.action === 'status') {
+      return {
+        mode: 'auto',
+        allowLive,
+        lockLive,
+        hud,
+        quantities,
+        ports: cdpPorts, tabs: [...tabs.values()].map(t => ({ id: t.id, port: t.port, title: t.title, connected: t.connected, healthy: t.connected && !!t.lastPollAt && Date.now() - t.lastPollAt <= 2000, lastPollAt: t.lastPollAt })),
+        pending: queue.pending,
+        blocked: queue.blocked,
+        history,
+      };
+    }
+    if (message.action === 'order') {
+      const tab = (message.targetId && [...tabs.values()].find(t => t.id === message.targetId || t.key === message.targetId)) || [...tabs.values()][0];
+      if (!tab) throw new Error('No TradingView chart tab is currently attached');
+      return execute(message.request, tab);
+    }
+    throw new Error('Expected status, stop, or order');
+  };
+
+  const server = net.createServer(socket => {
+    let input = '', handled = false;
+    socket.setTimeout(15000, () => socket.destroy());
+    socket.on('error', () => {});
+    socket.on('data', async chunk => {
+      if (handled) return;
+      input += chunk;
+      if (input.length > 8192) { handled = true; socket.end(JSON.stringify({ error: 'Request too large' }) + '\n'); return; }
+      if (!input.includes('\n')) return;
+      handled = true;
+      try { socket.end(JSON.stringify(await handle(JSON.parse(input.split('\n')[0]))) + '\n'); }
+      catch (e) { socket.end(JSON.stringify({ error: e.message }) + '\n'); }
+    });
+  });
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socketPath, resolve); });
+  await chmod(socketPath, 0o600);
+
+  await discover();
+  const discoverTimer = setInterval(() => { void discover(); }, 1500);
+  const pollTimer = setInterval(() => {
+    for (const tab of tabs.values()) void pollTab(tab);
+  }, 25);
+
+  console.log(JSON.stringify({ ready: true, mode: 'auto', allowLive, lockLive, hud, tabs: tabs.size, socket: socketPath }));
+  process.send?.({ type: 'order-buttons-ready', ready: true, pid: process.pid, mode: 'auto', allowLive, lockLive, hud, tabs: tabs.size });
+
+  let shutdownStarted = false;
+  const shutdown = async () => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    stopping = true;
+    clearInterval(discoverTimer);
+    clearInterval(pollTimer);
+    await closeOrderService(server, async () => {
+      while ([...tabs.values()].some(t => t.polling)) await new Promise(resolve => setTimeout(resolve, 25));
+      while (queue.pending) await new Promise(resolve => setTimeout(resolve, 50));
+      for (const id of [...tabs.keys()]) await detachTab(id, true);
+      await disconnect();
+    });
+    process.exit(0);
+  };
+  process.once('SIGINT', shutdown); process.once('SIGTERM', shutdown);
+  return server;
+}
+
 /** Keep the owned socket present until cleanup/acknowledgements are complete. */
 export async function closeOrderService(server, cleanup) {
   await cleanup();
@@ -336,32 +586,55 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const args = process.argv.slice(2);
     if (args[0] === 'status') console.log(JSON.stringify(await send({ action: 'status' }), null, 2));
     else if (args[0] === 'stop') console.log(JSON.stringify(await send({ action: 'stop' })));
+    else if (args[0] === 'install-daemon') {
+      const extraArgs = args.slice(1);
+      const res = await installDaemon({ scriptPath: fileURLToPath(import.meta.url), extraArgs });
+      console.log(JSON.stringify(res, null, 2));
+    }
+    else if (args[0] === 'uninstall-daemon') {
+      try { await send({ action: 'stop' }); } catch { /* not running */ }
+      const res = await uninstallDaemon();
+      console.log(JSON.stringify(res, null, 2));
+    }
     else if (args[0] === 'serve' || args[0] === 'start') {
-      const modes = ['--connected', '--paper', '--replay', '--live-webull', '--dry-run-webull', '--demo-tradestation', '--live-tradestation', '--dry-run-tradestation'].filter(flag => args.includes(flag));
+      const modes = ['--auto', '--connected', '--paper', '--replay', '--live-webull', '--dry-run-webull', '--demo-tradestation', '--live-tradestation', '--dry-run-tradestation'].filter(flag => args.includes(flag));
       if (modes.length !== 1) throw new Error('Select exactly one execution mode');
       const sizeIndex = args.indexOf('--sizes');
-      if (args.includes('--target') && (!args[args.indexOf('--target') + 1] || args[args.indexOf('--target') + 1].startsWith('--'))) throw new Error('--target requires a chart target ID');
-      const connection = await ensureOrderConnection();
-      if (connection.launched) console.log('Opened TradingView with the local shortcut connection. Connect the intended account and bring its chart to the front.');
-      if (args[0] === 'start') {
-        console.log('Starting shortcuts in the background. Bring the intended connected TradingView chart to the front.');
-        console.log(JSON.stringify(await startOrderServiceInBackground(fileURLToPath(import.meta.url), args.slice(1))));
-        console.log('Shortcuts are ready. Closing this Terminal window will not stop them.');
-        process.exit(0);
+      const quantities = sizeIndex < 0 ? [4, 3, 2, 1] : (args[sizeIndex + 1] || '').split(',').map(Number);
+      if (modes[0] === '--auto') {
+        if (args[0] === 'start') {
+          await ensureOrderConnection().catch(err => console.log(err.message));
+          console.log(JSON.stringify(await startOrderServiceInBackground(fileURLToPath(import.meta.url), args.slice(1))));
+          console.log('Always-on shortcuts are ready. Closing this Terminal window will not stop them.');
+          process.exit(0);
+        }
+        const portsIdx = args.indexOf('--ports'); await serveAuto({ allowLive: !args.includes('--no-live'), lockLive: args.includes('--lock-live'), hud: !args.includes('--no-hud'), quantities, ports: portsIdx < 0 ? null : (args[portsIdx + 1] || '').split(',').map(Number) });
+      } else {
+        if (args.includes('--target') && (!args[args.indexOf('--target') + 1] || args[args.indexOf('--target') + 1].startsWith('--'))) throw new Error('--target requires a chart target ID');
+        const connection = await ensureOrderConnection();
+        if (connection.launched) console.log('Opened TradingView with the local shortcut connection. Connect the intended account and bring its chart to the front.');
+        if (args[0] === 'start') {
+          console.log('Starting shortcuts in the background. Bring the intended connected TradingView chart to the front.');
+          console.log(JSON.stringify(await startOrderServiceInBackground(fileURLToPath(import.meta.url), args.slice(1))));
+          console.log('Shortcuts are ready. Closing this Terminal window will not stop them.');
+          process.exit(0);
+        }
+        await serve({ executionBroker: modes[0].endsWith('-tradestation') ? 'TradeStation' : 'Webull', mode: modes[0] === '--connected' ? 'connected' : modes[0] === '--replay' ? 'replay' : modes[0] === '--paper' ? 'paper' : modes[0] === '--demo-tradestation' ? 'broker-demo' : modes[0].startsWith('--live-') ? 'live' : 'dry-run', allowLive: args.includes('--enable-live-orders'), quantities, targetId: args.includes('--target') ? args[args.indexOf('--target') + 1] : null });
       }
-      await serve({ executionBroker: modes[0].endsWith('-tradestation') ? 'TradeStation' : 'Webull', mode: modes[0] === '--connected' ? 'connected' : modes[0] === '--replay' ? 'replay' : modes[0] === '--paper' ? 'paper' : modes[0] === '--demo-tradestation' ? 'broker-demo' : modes[0].startsWith('--live-') ? 'live' : 'dry-run', allowLive: args.includes('--enable-live-orders'), quantities: sizeIndex < 0 ? [4, 3, 2, 1] : (args[sizeIndex + 1] || '').split(',').map(Number), targetId: args.includes('--target') ? args[args.indexOf('--target') + 1] : null });
     }
     else if (args[0] === 'order') {
       const [, side, type, qty = '4'] = args;
       const status = await send({ action: 'status' });
-      await reconnectTo(status.target);
+      const targetId = status.mode === 'auto' ? status.tabs?.[0]?.id : status.target;
+      if (!targetId) throw new Error('No TradingView chart tab is currently attached');
+      await reconnectTo(targetId);
       const priceIndex = args.indexOf('--price');
       const snap = await sessionSnapshot();
-      const capture = priceIndex < 0 ? await evaluate(`window.__tvOrderButtons.capture(true,${JSON.stringify(side)},${JSON.stringify(type)})`) : { price: Number(args[priceIndex + 1]), capturedAt: Date.now(), chartSymbol: snap.chartSymbol, replaySession: snap.replaySession, replayTime: snap.replayTime };
-      const result = await send({ action: 'order', request: { id: randomUUID(), side, type, quantity: Number(qty), ...capture } });
+      const capture = priceIndex < 0 ? await evaluate(`window.__tvOrderButtons.capture(true,${JSON.stringify(side)},${JSON.stringify(type)})`) : { price: Number(args[priceIndex + 1]), capturedAt: Date.now(), chartSymbol: snap.chartSymbol, brokerId: snap.brokerId, broker: snap.broker, account: snap.account, accountType: snap.accountType, replaySession: snap.replaySession, replayTime: snap.replayTime };
+      const result = await send({ action: 'order', targetId, request: { id: randomUUID(), side, type, quantity: Number(qty), ...capture } });
       console.log(JSON.stringify(result, null, 2));
       if (result.error) process.exitCode = 1;
       await disconnect();
-    } else throw new Error('Use start --connected | serve --connected | status | stop | order buy|sell limit|stop quantity [--price PRICE]');
+    } else throw new Error('Use start --auto | serve --auto | install-daemon | uninstall-daemon | start --connected | status | stop | order buy|sell limit|stop quantity [--price PRICE]');
   } catch (error) { process.send?.({ type: 'order-buttons-error', error: error.message }); console.error(error.message); await disconnect(); process.exitCode = 1; }
 }

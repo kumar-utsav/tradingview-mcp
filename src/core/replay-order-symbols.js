@@ -3,10 +3,13 @@
 // Serialized into TradingView. Correct only missing report identity, never
 // execution facts, prices, quantities, bracket relationships or broker commands.
 export function installReplayOrderSymbols(ownerId, policy) {
-  if (policy.brokerId !== 'REPLAYBROKER') return { installed: false, applicable: false };
+  const isAuto = policy.mode === 'auto';
+  if (!isAuto && policy.brokerId !== 'REPLAYBROKER') return { installed: false, applicable: false };
   const trading = window.TradingViewApi?._tradingService?.trading();
   const broker = trading?.activeBroker();
-  const matchesPolicy = b => b?.metainfo().id === policy.brokerId && String(b.currentAccount()) === policy.account && b.currentAccountType() === policy.accountType;
+  const matchesPolicy = b => isAuto
+    ? b?.metainfo?.().id === 'REPLAYBROKER' && b.currentAccountType?.() === 'demo'
+    : b?.metainfo().id === policy.brokerId && String(b.currentAccount()) === policy.account && b.currentAccountType() === policy.accountType;
   if (!matchesPolicy(broker)) return { installed: false, applicable: false };
   const native = broker._brokerConnection?._brokerConnection?.currentAccountApi()?.ordersCapability;
   const transport = native?._transport;
@@ -14,6 +17,8 @@ export function installReplayOrderSymbols(ownerId, policy) {
   const previous = window.__tvOrderReplaySymbols;
   if (previous?.ownerId === ownerId && previous.isCurrent()) return { installed: true };
   previous?.dispose();
+  const resolvedCache = new Map();
+  const pendingResolutions = new Set();
   const original = transport.getAllChartsTradingData;
   const descriptor = Object.getOwnPropertyDescriptor(transport, 'getAllChartsTradingData');
   const wrapped = function (...args) {
@@ -24,7 +29,22 @@ export function installReplayOrderSymbols(ownerId, policy) {
       if (report.symbol) return report;
       const chart = widgets.find(w => String(w.model().id()) === String(report.hostId));
       if (!chart) return report;
-      const pinned = policy.charts?.find(c => c.id === String(chart.id()) && c.chartSymbol === chart.model().mainSeries().symbol());
+      const chartSymbol = chart.model().mainSeries().symbol();
+      if (isAuto) {
+        const cached = resolvedCache.get(chartSymbol);
+        if (cached) return { ...report, symbol: cached };
+        if (chartSymbol && !pendingResolutions.has(chartSymbol) && typeof trading.getActualSymbol === 'function') {
+          pendingResolutions.add(chartSymbol);
+          Promise.resolve(trading.getActualSymbol(chartSymbol)).then(res => {
+            if (res?.symbol) {
+              resolvedCache.set(chartSymbol, res.symbol);
+              try { broker._host?.ordersFullUpdate?.(); } catch { /* ignore */ }
+            }
+          }).catch(() => {}).finally(() => { pendingResolutions.delete(chartSymbol); });
+        }
+        return report;
+      }
+      const pinned = policy.charts?.find(c => c.id === String(chart.id()) && c.chartSymbol === chartSymbol);
       return pinned?.symbol ? { ...report, symbol: pinned.symbol } : report;
     });
   };

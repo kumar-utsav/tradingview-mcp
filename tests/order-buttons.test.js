@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { serve, closeOrderService, installKeys, waitForOrderTarget } from '../scripts/order-buttons.mjs';
 import { orderInPage, validateOrderRequest, runOrder } from '../src/core/order-buttons.js';
 import { OrderButtonQueue } from '../src/core/order-button-queue.js';
+import { buildLaunchAgentPlist, buildSystemdUnit, DAEMON_LABEL } from '../src/core/order-daemon.js';
 
 const policy = { mode: 'paper', broker: 'Paper Trading', account: 'demo-account', symbol: 'CME_MINI:MES1!' };
 const request = overrides => ({ side: 'buy', type: 'limit', quantity: 4, price: 7500.12, chartSymbol: policy.symbol, capturedAt: Date.now(), ...overrides });
@@ -631,4 +632,54 @@ test('explicit rejected order status does not latch the queue and retains broker
   assert.equal(result.rejected, true);
   assert.equal(result.error, 'Order rejected by exchange');
   assert.equal(queue.blocked, false);
+});
+
+test('auto mode routes dynamically across Paper, Replay, and Webull Live without startup pinning', async () => {
+  const autoPolicy = { mode: 'auto', allowLive: true };
+  // Paper Trading demo with a newly-selected symbol
+  const paper = fixture({ brokerId: 'Paper', title: 'Paper Trading', account: 'p-1', accountType: 'demo', symbolMap: { 'CME_MINI:MNQ1!': 'CME_MINI:MNQH2027' } });
+  const chartWidget = { id: () => 'pane-1', model: () => ({ id: () => 'model-1', mainSeries: () => ({ symbol: () => 'CME_MINI:MNQ1!' }) }) };
+  const paperMulti = fixture({ brokerId: 'Paper', title: 'Paper Trading', account: 'p-1', accountType: 'demo', chartWidgets: [chartWidget], symbolMap: { 'CME_MINI:MNQ1!': 'CME_MINI:MNQH2027' } });
+  const r1 = await paperMulti.run(request({ chartId: 'pane-1', chartSymbol: 'CME_MINI:MNQ1!', brokerId: 'Paper', broker: 'Paper Trading', account: 'p-1', accountType: 'demo' }), autoPolicy);
+  assert.equal(r1.verified, true);
+  assert.equal(r1.symbol, 'CME_MINI:MNQH2027');
+
+  // Replay Broker demo with blank native report symbol resolved dynamically from hostId
+  const replayWidget = { id: () => 'pane-r', model: () => ({ id: () => 'right-model', mainSeries: () => ({ symbol: () => 'CME_MINI:MES1!' }) }) };
+  const replay = fixture({ brokerId: 'REPLAYBROKER', title: 'Replay Broker', account: 'r-1', accountType: 'demo', inReplay: true, emptyReportSymbol: true, replayHostId: 'right-model', chartWidgets: [replayWidget], symbolMap: { 'CME_MINI:MES1!': 'CME_MINI:MESH2027' } });
+  const r2 = await replay.run(candleStop('buy', { chartId: 'pane-r', chartSymbol: 'CME_MINI:MES1!', brokerId: 'REPLAYBROKER', broker: 'Replay Broker', account: 'r-1', accountType: 'demo', replaySession: 'replay-session', replayTime: 1700000000 }), autoPolicy);
+  assert.equal(r2.verified, true);
+  assert.equal(r2.symbol, 'CME_MINI:MESH2027');
+
+  // Webull live when allowed and unlocked
+  const live = fixture({ brokerId: 'WEBULL', title: 'Webull', account: 'w-live', accountType: 'live' });
+  const r3 = await live.run(request({ brokerId: 'WEBULL', broker: 'Webull', account: 'w-live', accountType: 'live', liveLocked: false }), autoPolicy);
+  assert.equal(r3.verified, true);
+  assert.equal(paper.calls.length, 0);
+});
+
+test('auto mode blocks live orders when liveLocked is true or account changed mid-flight', async () => {
+  const autoPolicy = { mode: 'auto', allowLive: true };
+  const live = fixture({ brokerId: 'WEBULL', title: 'Webull', account: 'w-live', accountType: 'live' });
+  await assert.rejects(live.run(request({ brokerId: 'WEBULL', broker: 'Webull', account: 'w-live', accountType: 'live', liveLocked: true }), autoPolicy), /explicitly enabled/);
+  await assert.rejects(live.run(request({ brokerId: 'WEBULL', broker: 'Webull', account: 'other-acct', accountType: 'live', liveLocked: false }), autoPolicy), /configured destination/);
+  assert.equal(live.calls.length, 0);
+});
+
+test('buildLaunchAgentPlist produces a valid always-on macOS LaunchAgent', () => {
+  const xml = buildLaunchAgentPlist({ nodePath: '/usr/local/bin/node', scriptPath: '/tmp/order-buttons.mjs', extraArgs: ['--lock-live'], logPath: '/tmp/order.log' });
+  assert.match(xml, new RegExp(`<string>${DAEMON_LABEL}</string>`));
+  assert.match(xml, /<string>serve<\/string>/);
+  assert.match(xml, /<string>--auto<\/string>/);
+  assert.match(xml, /<string>--lock-live<\/string>/);
+  assert.match(xml, /<key>RunAtLoad<\/key>\s*<true\/>/);
+  assert.match(xml, /<key>KeepAlive<\/key>\s*<true\/>/);
+});
+
+test('buildSystemdUnit produces a valid always-on Linux systemd user service', () => {
+  const unit = buildSystemdUnit({ nodePath: '/home/u/.nvm/node', scriptPath: '/home/u/repo/scripts/order-buttons.mjs', workingDir: '/home/u/repo', envFile: '.env', extraArgs: ['--lock-live'] });
+  assert.match(unit, /WorkingDirectory=\/home\/u\/repo/);
+  assert.match(unit, /ExecStart=\/home\/u\/\.nvm\/node --env-file=\.env \/home\/u\/repo\/scripts\/order-buttons\.mjs serve --auto --lock-live/);
+  assert.match(unit, /Restart=always/);
+  assert.match(unit, /WantedBy=default\.target/);
 });

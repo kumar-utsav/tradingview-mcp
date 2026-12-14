@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
 import { replayWithAnnotations } from '../src/core/replay-annotations.js';
 import { createDayMarkingsClient, readReplayBridgeConfig } from '../src/core/day-markings.js';
 import { CDP_HOST, CDP_PORT, disconnect } from '../src/connection.js';
@@ -8,7 +9,7 @@ const config = await readReplayBridgeConfig();
 const { base } = config;
 const { load } = createDayMarkingsClient(config);
 const instance = randomUUID();
-const name = process.env.REPLAY_BRIDGE_NAME;
+const name = process.env.REPLAY_BRIDGE_NAME || (typeof config.name === 'string' && config.name.trim()) || hostname();
 const requireChart = process.env.REPLAY_BRIDGE_REQUIRE_CHART === '1';
 let stopping = false;
 process.on('SIGINT', () => { stopping = true; });

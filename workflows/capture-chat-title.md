@@ -16,8 +16,7 @@ For a multi-day batch, use `YYYY-MM-DD to YYYY-MM-DD`; for multiple tickers, lis
 the distinct tickers separated by commas. Build the title from the full selected
 scope so processing the next trade does not rename it to only that trade.
 
-Discover `set_thread_title` and call it with `title`, omitting `threadId` to
-target the current chat. A successful tool result completes the rename; no
-additional confirmation is needed. If the tool is unavailable or fails, continue
-the capture and briefly report that the chat title could not be updated. Respect
-an explicit user title or instruction to keep the existing title.
+- **In Antigravity:** Call `ConversationService/UpdateConversation` (per the `conversations` skill) using `$ANTIGRAVITY_LS_ADDRESS`, `$ANTIGRAVITY_CSRF_TOKEN`, and `$ANTIGRAVITY_CONVERSATION_ID` (pass the title in `"annotations": {"title": "<title>"}` with headers `Content-Type: application/json`, `Connect-Protocol-Version: 1`, and `x-antigravity-csrf-token: $ANTIGRAVITY_CSRF_TOKEN`; if the sandbox blocks localhost, rerun outside the sandbox).
+- **In Codex:** Discover `set_thread_title` and call it with `title`, omitting `threadId` to target the current chat.
+
+A successful tool/API result completes the rename; no additional confirmation is needed. If the rename mechanism is unavailable or fails, continue the capture and briefly report that the chat title could not be updated. Respect an explicit user title or instruction to keep the existing title.
