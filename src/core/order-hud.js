@@ -94,7 +94,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
 
   const pill = document.createElement('div');
   pill.id = 'tv-order-hud-pill';
-  pill.title = 'Drag to move · ⇧⌥+Click or ⌥+Space on any candle/price to place an order';
+  pill.title = 'Drag to move · ⇧⌥+Click any candle or price to place an order';
   const dot = document.createElement('span');
   dot.className = 'tv-hud-dot';
   const label = document.createElement('span');
@@ -325,15 +325,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   };
 
   const onKeyDown = e => {
-    if (e.key === 'Escape' && activeMenu) { e.preventDefault(); closeMenu(); return; }
-    if (!e.isTrusted || e.code !== 'Space' || !e.altKey || e.shiftKey || e.ctrlKey || e.metaKey) return;
-    if (document.activeElement?.matches('input,textarea,[contenteditable="true"]')) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    if (e.repeat) return;
-    const pt = window.__tvOrderButtons?.getPointer?.();
-    if (!pt) { toast('Move cursor over a chart candle or price first', 'err'); return; }
-    openCursorMenu(pt.x, pt.y);
+    if (e.key === 'Escape' && activeMenu) { e.preventDefault(); closeMenu(); }
   };
 
   document.addEventListener('pointerdown', onMenuPointerDown, true);
