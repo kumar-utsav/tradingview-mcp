@@ -125,6 +125,7 @@ export function installKeys(mode, quantities, ownerId, brokerLabel) {
     capture,
     submit: request => enqueue({ request }),
     setPointer: (x, y) => { pointer = { x, y }; },
+    getPointer: () => (pointer ? { ...pointer } : null),
     getLiveLocked: () => liveLocked,
     setLiveLocked: locked => { liveLocked = !!locked; },
     dispose: () => { document.removeEventListener('keydown', onKey, true); document.removeEventListener('pointermove', onMove, true); document.removeEventListener('pointerleave', clearPointer); window.removeEventListener('blur', clearPointer); },

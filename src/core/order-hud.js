@@ -94,7 +94,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
 
   const pill = document.createElement('div');
   pill.id = 'tv-order-hud-pill';
-  pill.title = 'Drag to move · ⌥+Click any candle or price to place an order';
+  pill.title = 'Drag to move · ⇧⌥+Click or ⌥+Space on any candle/price to place an order';
   const dot = document.createElement('span');
   dot.className = 'tv-hud-dot';
   const label = document.createElement('span');
@@ -304,26 +304,43 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     activeMenu = menu;
   };
 
-  const onAltClick = e => {
-    if (!e.isTrusted || e.button !== 0 || !e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
-    if (e.target?.closest?.('#tv-order-hud-root, #tv-order-hud-menu')) return;
+  const isMenuClick = e => e.isTrusted && e.button === 0 && e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.target?.closest?.('#tv-order-hud-root, #tv-order-hud-menu');
+
+  const onMenuPointerDown = e => {
+    if (!isMenuClick(e)) return;
     if (document.activeElement?.matches('input,textarea,[contenteditable="true"]')) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     openCursorMenu(e.clientX, e.clientY);
   };
 
+  const swallowMenuClick = e => {
+    if (!isMenuClick(e)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  };
+
   const onDocClick = e => {
     if (activeMenu && !e.target?.closest?.('#tv-order-hud-menu')) closeMenu();
   };
 
-  const onEsc = e => {
-    if (e.key === 'Escape' && activeMenu) { e.preventDefault(); closeMenu(); }
+  const onKeyDown = e => {
+    if (e.key === 'Escape' && activeMenu) { e.preventDefault(); closeMenu(); return; }
+    if (!e.isTrusted || e.code !== 'Space' || !e.altKey || e.shiftKey || e.ctrlKey || e.metaKey) return;
+    if (document.activeElement?.matches('input,textarea,[contenteditable="true"]')) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (e.repeat) return;
+    const pt = window.__tvOrderButtons?.getPointer?.();
+    if (!pt) { toast('Move cursor over a chart candle or price first', 'err'); return; }
+    openCursorMenu(pt.x, pt.y);
   };
 
-  document.addEventListener('pointerdown', onAltClick, true);
+  document.addEventListener('pointerdown', onMenuPointerDown, true);
+  document.addEventListener('mousedown', swallowMenuClick, true);
+  document.addEventListener('click', swallowMenuClick, true);
   document.addEventListener('mousedown', onDocClick, true);
-  document.addEventListener('keydown', onEsc, true);
+  document.addEventListener('keydown', onKeyDown, true);
 
   window.__tvOrderHud = {
     ownerId,
@@ -336,9 +353,11 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
       pill.removeEventListener('mousedown', onDragStart);
       window.removeEventListener('mousemove', onDragMove, true);
       window.removeEventListener('mouseup', onDragEnd, true);
-      document.removeEventListener('pointerdown', onAltClick, true);
+      document.removeEventListener('pointerdown', onMenuPointerDown, true);
+      document.removeEventListener('mousedown', swallowMenuClick, true);
+      document.removeEventListener('click', swallowMenuClick, true);
       document.removeEventListener('mousedown', onDocClick, true);
-      document.removeEventListener('keydown', onEsc, true);
+      document.removeEventListener('keydown', onKeyDown, true);
       root.remove();
       style.remove();
       if (window.__tvOrderHud?.ownerId === ownerId) delete window.__tvOrderHud;
