@@ -180,8 +180,8 @@ These tools can return large payloads. Follow these rules to avoid context bloat
 ## Architecture
 
 ```
-Codex ←→ SSH stdio ←→ MCP Server (Ubuntu)
-MCP Server ←→ Ubuntu loopback:19222 ←→ SSH tunnel ←→ Mac loopback:9222 ←→ TradingView Desktop
+Client (Antigravity / Codex) ←→ local stdio ←→ MCP Server (Mac) ←→ 127.0.0.1:9222 ←→ TradingView Desktop
+TradingView MCP / LaunchAgents (Mac) ←→ Tailscale HTTP (http://100.125.89.9:5555) ←→ Trading App & PostgreSQL (Ubuntu)
 ```
 
 Pine graphics path: `study._graphics._primitivesCollection.dwglines.get('lines').get(false)._primitivesDataById`
@@ -230,14 +230,13 @@ day's saved drawings before screenshots. Replay trade restores them alongside
 the fills.
 
 These two personal skills are linked from `/Users/utsav/.agents/skills/`, so
-requests can originate in any local Codex project. Read the skills locally and
-run new capture commands on Ubuntu from `/home/seungja/Projects/tradingview-mcp`
-using the [Ubuntu workflow](workflows/ubuntu-capture.md).
+requests can originate in any local project. Run new capture commands locally on
+the Mac from `/Users/utsav/Projects/tradingview-mcp` with `node --env-file=.env`.
 
 ## Temporary work and cleanup
 
 Never create capture folders or files on the Desktop. New journal/backtest run
-files belong under `/home/seungja/Projects/tradingview-mcp/captures/`
+files belong under `/Users/utsav/Projects/tradingview-mcp/captures/`
 in unique `journal/YYYY-MM-DD-run-id` or `backtest/YYYY-MM-DD-run-id` directories.
 The `/captures/` directory is Git-ignored; do not force-add capture artifacts.
 Retain unfinished packs for recovery and delete completed packs after API verification.

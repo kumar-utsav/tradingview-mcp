@@ -1,7 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { evaluate, evaluateAsync, getClient } from '../src/connection.js';
 import {
-  activeChartBoundsExpression, beginPositionIsolationExpression,
+  beginPositionIsolationExpression,
   showOnlyPositionExpression, restorePositionIsolationExpression,
 } from '../src/core/trading-sync.js';
 import { removeOne } from '../src/core/drawing.js';
@@ -51,12 +51,8 @@ export async function showDrawingsForCapture(read = evaluateAsync) {
 }
 
 async function screenshotBytes() {
-  const bounds = await evaluate(activeChartBoundsExpression);
-  if (!bounds || !(bounds.width > 0 && bounds.height > 0)) throw Error('Active chart screenshot bounds unavailable');
   const client = await getClient();
-  const {data} = await client.Page.captureScreenshot({format:'png',clip:{
-    x:bounds.x,y:bounds.y,width:bounds.width,height:bounds.height,scale:1,
-  }});
+  const {data} = await client.Page.captureScreenshot({format:'png'});
   return Buffer.from(data || '', 'base64');
 }
 

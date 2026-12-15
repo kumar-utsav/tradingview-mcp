@@ -6,8 +6,8 @@ For captures and saved-pack continuations, follow the shared
 Before every new capture or explicit RR amendment, read [the shared capture RR policy](capture-rr.md). It governs each entry/add’s buffered retest SL, Initial RR, best-exit Final RR, every FIFO-allocated scale-out/closing-fill RR, Details fields and independent API verification. It supersedes older stop/target/RR instructions below; legacy sealed packs keep their recorded policy.
 
 
-Run commands on the [Ubuntu capture host](ubuntu-capture.md).
-New run files belong under `/home/seungja/Projects/tradingview-mcp/captures/journal/YYYY-MM-DD-run-id/`.
+Run commands locally on the Mac from `/Users/utsav/Projects/tradingview-mcp` using `node --env-file=.env`.
+New run files belong under `/Users/utsav/Projects/tradingview-mcp/captures/journal/YYYY-MM-DD-run-id/`.
 Never create capture folders or files on the Desktop. Keep pending packs here
 for recovery; put disposable audits/scripts in the OS temporary directory.
 
@@ -134,10 +134,10 @@ retry from the saved pack with `node workflows/drawings-only.mjs PACK`.
 
 Remove generated annotations, restore any temporarily hidden commentary, and
 verify original symbol/timeframe/view/price scale and user drawings. Disconnect.
-Create a unique durable pack under `/home/seungja/Projects/tradingview-mcp/captures/journal/`:
+Create a unique durable pack under `/Users/utsav/Projects/tradingview-mcp/captures/journal/`:
 
 ```sh
-node workflows/journal-pack.mjs create-notes /absolute/run/pack-config.json "/home/seungja/Projects/tradingview-mcp/captures/journal/YYYY-MM-DD-run-id"
+node --env-file=.env workflows/journal-pack.mjs create-notes /absolute/run/pack-config.json "/Users/utsav/Projects/tradingview-mcp/captures/journal/YYYY-MM-DD-run-id"
 ```
 
 For new packs the config contains `snapshot_path`, `review_path`, `evidence_path`,
@@ -216,7 +216,7 @@ whole-trade entry. Capture one entry-specific chart attachment for each linked
 entry; the whole trade remains visible through the linked entry set.
 
 After the final API read-back succeeds, a completed pack under
-`/home/seungja/Projects/tradingview-mcp/captures/` (or a legacy Desktop pack) is deleted automatically. The trading app database is
+`/Users/utsav/Projects/tradingview-mcp/captures/` (or a legacy Desktop pack) is deleted automatically. The trading app database is
 the system of record; incomplete or failed packs remain on disk for recovery.
 
 ## 4. Review and save existing checklist selections

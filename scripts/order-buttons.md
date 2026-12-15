@@ -122,6 +122,7 @@ node scripts/order-buttons.mjs uninstall-daemon
 In `--auto` mode:
 - **Stream Deck shortcuts (`F13`/`F16`/`F17`/`F18`/`F19`) work unchanged** on every open TradingView chart tab.
 - **No-Stream-Deck on-chart HUD**: a compact draggable status pill shows the active broker/account (`REPLAY`, `PAPER`, or `LIVE` with a one-click **Locked/Armed** toggle) and a one-click **`Cancel All`** button.
+- **Replay 6:30 AM Pacific switcher (`⇧⌥D`)**: when in Replay mode, the HUD pill adds compact `‹` / date / `›` controls to jump directly to any date right before **6:30 AM Pacific** (next bar step reveals the 6:30 AM candle, skipping weekends on `‹`/`›` and requiring a second click if the current replay session has trades). Press `⇧⌥D` from any chart to open the date picker.
 - **Cursor order menu (`⇧⌥+Click`)**: Shift+Option+Click on any candle or empty price level to open a quick order menu right at the cursor with live entry and stop-loss previews for `Buy Stop`, `Buy Limit`, `Sell Limit`, and `Sell Stop`.
 - Pass `--no-hud` to disable the on-chart HUD or `--lock-live` to start with live accounts locked until unlocked in the pill.
 - All legacy single-tab pinned modes (`--connected`, `--paper`, `--replay`, `--live-*`, `--demo-*`, `--dry-run-*`) remain supported.

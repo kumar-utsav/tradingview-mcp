@@ -6,8 +6,8 @@ For captures and saved-pack continuations, follow the shared
 Before every new capture or explicit RR amendment, read [the shared capture RR policy](capture-rr.md). It governs each entry/add’s buffered retest SL, Initial RR, best-exit Final RR, every FIFO-allocated scale-out/closing-fill RR, Details fields and independent API verification. It supersedes older stop/target/RR instructions below; legacy sealed packs keep their recorded policy.
 
 
-Run commands on the [Ubuntu capture host](ubuntu-capture.md).
-New run files belong under `/home/seungja/Projects/tradingview-mcp/captures/backtest/YYYY-MM-DD-run-id/`.
+Run commands locally on the Mac from `/Users/utsav/Projects/tradingview-mcp` using `node --env-file=.env`.
+New run files belong under `/Users/utsav/Projects/tradingview-mcp/captures/backtest/YYYY-MM-DD-run-id/`.
 Never create capture folders or files on the Desktop. Keep pending packs here
 for recovery; put disposable audits/scripts in the OS temporary directory.
 
@@ -126,7 +126,7 @@ For drawing-based backtests, run:
 node workflows/backtest-freeze.mjs freeze-chat YYYY-MM-DD NEW_PACK
 ```
 
-Use a unique durable directory under `/home/seungja/Projects/tradingview-mcp/captures/backtest/`. Do not extract chart
+Use a unique durable directory under `/Users/utsav/Projects/tradingview-mcp/captures/backtest/`. Do not extract chart
 commentary as user notes. Preserve structural drawings and original chart state.
 Screenshot isolation must show only the mapped position tool; never substitute
 a full-day or duplicate frame. View annotated-start.png, day.png and every
@@ -181,7 +181,7 @@ It never calls the capture-review save endpoint or creates checklist items.
 The notes-only baseline and sealed input remain in the pack for recovery/retry.
 
 After the final API read-back succeeds, a completed pack under
-`/home/seungja/Projects/tradingview-mcp/captures/` (or a legacy Desktop pack) is deleted automatically. The trading app database is
+`/Users/utsav/Projects/tradingview-mcp/captures/` (or a legacy Desktop pack) is deleted automatically. The trading app database is
 the system of record; incomplete or failed packs remain on disk for recovery.
 
 For drawing packs, use backtest-freeze.mjs assemble with mapped notes and optional

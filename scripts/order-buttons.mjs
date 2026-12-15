@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import net from 'node:net';
+import { execFile } from 'node:child_process';
 import { chmod, lstat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { ensureOrderConnection, startOrderServiceInBackground } from '../src/core/order-startup.js';
 import { installReplayOrderSymbols } from '../src/core/replay-order-symbols.js';
@@ -355,6 +356,69 @@ async function claimOrderSocket() {
   } catch (e) { if (e.code !== 'ENOENT') throw e; }
 }
 
+export function formatCaptureToast(result) {
+  if (!result || typeof result !== 'object') return 'Capture saved';
+  if (result.capture_kind === 'drawings_only') {
+    return `Saved ${result.date} · drawings only (0 trades)`;
+  }
+  const count = Number.isFinite(result.trade_count) ? result.trade_count : (Array.isArray(result.trades) ? result.trades.length : 0);
+  const tradesLabel = `${count} trade${count === 1 ? '' : 's'}`;
+  const pnl = Number.isFinite(result.net_pnl)
+    ? ` · ${result.net_pnl < 0 ? '-' : '+'}$${Math.abs(result.net_pnl).toFixed(2)} USD`
+    : '';
+  return `Saved ${tradesLabel} (${result.date})${pnl}`;
+}
+
+export function runCaptureBacktest({
+  port = CDP_PORT,
+  date = null,
+  nodePath = process.execPath,
+  timeoutMs = 180000,
+  exec = execFile,
+} = {}) {
+  if (date != null && !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return Promise.reject(new Error('Capture date must be YYYY-MM-DD'));
+  }
+  if (!Number.isSafeInteger(port) || port <= 0) {
+    return Promise.reject(new Error('Valid local CDP port required for capture'));
+  }
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const scriptPath = join(repoRoot, 'workflows', 'backtest-capture-save.mjs');
+  const envFile = join(repoRoot, '.env');
+  const nodeArgs = ['--env-file-if-exists=' + envFile, scriptPath];
+  if (date) nodeArgs.push(date);
+  return new Promise((resolve, reject) => {
+    exec(
+      nodePath,
+      nodeArgs,
+      {
+        cwd: repoRoot,
+        env: { ...process.env, TV_CDP_PORT: String(port) },
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = String(stderr || stdout || err.message || 'Capture failed').trim().split('\n').pop();
+          reject(new Error(detail || err.message));
+          return;
+        }
+        const raw = String(stdout || '').trim();
+        const jsonStart = raw.indexOf('{');
+        if (jsonStart < 0) {
+          reject(new Error('Capture script returned no JSON result'));
+          return;
+        }
+        try {
+          resolve(JSON.parse(raw.slice(jsonStart)));
+        } catch (parseErr) {
+          reject(new Error(`Invalid capture output: ${parseErr.message}`));
+        }
+      },
+    );
+  });
+}
+
 /** Always-on multi-tab daemon: auto-attaches to all TradingView chart tabs and survives restarts. */
 export async function serveAuto({ allowLive = true, lockLive = false, quantities = [4, 3, 2, 1], hud = true, ports = null } = {}) {
   const cdpPorts = (ports && ports.length ? ports : (process.env.TV_ORDER_CDP_PORTS ? process.env.TV_ORDER_CDP_PORTS.split(',').map(Number) : [CDP_PORT])).filter(p => Number.isSafeInteger(p) && p > 0);
@@ -366,6 +430,7 @@ export async function serveAuto({ allowLive = true, lockLive = false, quantities
   const tabs = new Map();
   let stopping = false;
   let discovering = false;
+  let capturing = false;
   const ownerId = randomUUID();
   const policy = { mode: 'auto', allowLive };
   const display = text => console.log(JSON.stringify({ event: 'order-buttons', mode: 'auto', message: text }));
@@ -380,6 +445,36 @@ export async function serveAuto({ allowLive = true, lockLive = false, quantities
     display(text);
     if (hud && tab?.client) {
       tab.client.Runtime.evaluate({ expression: `window.__tvOrderHud?.toast(${JSON.stringify(text)},${JSON.stringify(kind)})`, returnByValue: true }).catch(() => {});
+    }
+  };
+
+  const setHudCaptureBusy = (tab, busy) => {
+    if (hud && tab?.client) {
+      tab.client.Runtime.evaluate({ expression: `window.__tvOrderHud?.setCaptureBusy?.(${JSON.stringify(!!busy)})`, returnByValue: true }).catch(() => {});
+    }
+  };
+
+  const handleCapture = async (request, tab) => {
+    if (stopping) throw new Error('Order button service is stopping');
+    if (capturing) {
+      notifyTab(tab, 'Capture already in progress', 'err');
+      return { skipped: true, reason: 'already_running' };
+    }
+    capturing = true;
+    setHudCaptureBusy(tab, true);
+    const date = typeof request?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(request.date) ? request.date : null;
+    display(`CAPTURE BACKTEST · starting ${date || 'active replay date'} on port ${tab.port}`);
+    try {
+      const result = await runCaptureBacktest({ port: tab.port, date });
+      notifyTab(tab, formatCaptureToast(result), 'ok');
+      return result;
+    } catch (error) {
+      const clean = String(error.message || 'Capture failed').split('\n')[0].replace(/^Error:\s*/, '');
+      notifyTab(tab, `Capture failed · ${clean}`, 'err');
+      throw error;
+    } finally {
+      capturing = false;
+      setHudCaptureBusy(tab, false);
     }
   };
 
@@ -476,10 +571,14 @@ export async function serveAuto({ allowLive = true, lockLive = false, quantities
         for (const message of response.result.value.messages) {
           if (typeof message.feedback === 'string') display(message.feedback.slice(0, 1000));
           else if (message.request) {
-            void execute(message.request, tab).catch(error => {
-              const clean = error.message.split('\n')[0].replace(/^JS evaluation error: Error: /, '');
-              notifyTab(tab, 'NOT SENT · ' + clean, 'err');
-            });
+            if (message.request.action === 'capture-backtest') {
+              void handleCapture(message.request, tab).catch(() => {});
+            } else {
+              void execute(message.request, tab).catch(error => {
+                const clean = error.message.split('\n')[0].replace(/^JS evaluation error: Error: /, '');
+                notifyTab(tab, 'NOT SENT · ' + clean, 'err');
+              });
+            }
           }
         }
       }
@@ -514,7 +613,12 @@ export async function serveAuto({ allowLive = true, lockLive = false, quantities
       if (!tab) throw new Error('No TradingView chart tab is currently attached');
       return execute(message.request, tab);
     }
-    throw new Error('Expected status, stop, or order');
+    if (message.action === 'capture-backtest') {
+      const tab = (message.targetId && [...tabs.values()].find(t => t.id === message.targetId || t.key === message.targetId)) || [...tabs.values()][0];
+      if (!tab) throw new Error('No TradingView chart tab is currently attached');
+      return handleCapture({ date: message.date || null }, tab);
+    }
+    throw new Error('Expected status, stop, order, or capture-backtest');
   };
 
   const server = net.createServer(socket => {
@@ -622,6 +726,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         await serve({ executionBroker: modes[0].endsWith('-tradestation') ? 'TradeStation' : 'Webull', mode: modes[0] === '--connected' ? 'connected' : modes[0] === '--replay' ? 'replay' : modes[0] === '--paper' ? 'paper' : modes[0] === '--demo-tradestation' ? 'broker-demo' : modes[0].startsWith('--live-') ? 'live' : 'dry-run', allowLive: args.includes('--enable-live-orders'), quantities, targetId: args.includes('--target') ? args[args.indexOf('--target') + 1] : null });
       }
     }
+    else if (args[0] === 'capture') {
+      const date = args[1] && !args[1].startsWith('--') ? args[1] : null;
+      const result = await runCaptureBacktest({ port: CDP_PORT, date });
+      console.log(JSON.stringify(result, null, 2));
+    }
     else if (args[0] === 'order') {
       const [, side, type, qty = '4'] = args;
       const status = await send({ action: 'status' });
@@ -635,6 +744,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.log(JSON.stringify(result, null, 2));
       if (result.error) process.exitCode = 1;
       await disconnect();
-    } else throw new Error('Use start --auto | serve --auto | install-daemon | uninstall-daemon | start --connected | status | stop | order buy|sell limit|stop quantity [--price PRICE]');
+    } else throw new Error('Use start --auto | serve --auto | install-daemon | uninstall-daemon | start --connected | status | stop | capture [YYYY-MM-DD] | order buy|sell limit|stop quantity [--price PRICE]');
   } catch (error) { process.send?.({ type: 'order-buttons-error', error: error.message }); console.error(error.message); await disconnect(); process.exitCode = 1; }
 }

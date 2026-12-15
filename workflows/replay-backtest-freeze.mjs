@@ -91,7 +91,8 @@ export async function freezeReplayDay(date,directory,{deps={},grouping='per_entr
 }
 
 async function captureVisibleReplayDay(date,directory,{deps,grouping,notesOnly,automaticPositions,readiness,snapshot,restoreDrawingVisibility}){
-  const read=deps.evaluate||evaluate,readAsync=deps.evaluateAsync||deps.evaluate||evaluateAsync,capture=deps.captureScreenshot||captureChartScreenshot;
+  const read=deps.evaluate||evaluate,readAsync=deps.evaluateAsync||deps.evaluate||evaluateAsync;
+  const capture=deps.captureScreenshot||(async()=>{const c=await getClient();return (await c.Page.captureScreenshot({format:'png'})).data;});
   const evidence=await read(frozenChartEvidenceExpression(date,false,false));
   const capturedAt=new Date().toISOString();
   await write(path.join(directory,'recovery.json'),json({snapshot,evidence}));

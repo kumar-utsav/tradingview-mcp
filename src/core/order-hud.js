@@ -1,8 +1,9 @@
 /* global window, document, localStorage, crypto */
 
 // Self-contained function serialized into TradingView tabs over CDP.
-// Renders a compact draggable status pill + Shift+Option+Click cursor order menu
-// that delegates all order capture and submission to window.__tvOrderButtons.
+// Renders a compact draggable status pill, Replay 6:30 AM PT date switcher,
+// and Shift+Option+Click cursor order menu that delegates order capture and
+// submission to window.__tvOrderButtons.
 export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}) {
   if (!document.body) {
     document.addEventListener('DOMContentLoaded', () => installOrderHud(ownerId, quantities, options), { once: true });
@@ -11,6 +12,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   window.__tvOrderHud?.dispose();
   document.getElementById('tv-order-hud-root')?.remove();
   document.getElementById('tv-order-hud-menu')?.remove();
+  document.getElementById('tv-order-hud-replay-pop')?.remove();
   document.getElementById('tv-order-hud-style')?.remove();
 
   const STORAGE_POS = 'tv-order-hud-pos-v1';
@@ -18,6 +20,68 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   let liveLocked = options.lockLive === true;
   let toastTimer = null;
   let activeMenu = null;
+  let activeReplayPop = null;
+  let cachedReplayCtrl = null;
+  let loadingReplayCtrl = false;
+  let currentReplayDateYmd = null;
+  let replayBusy = false;
+  let captureBusy = false;
+  let pendingReplayConfirm = null;
+
+  const PACIFIC_DT = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hourCycle: 'h23',
+  });
+  const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const unwrap = v => (v && typeof v === 'object' && typeof v.value === 'function') ? v.value() : v;
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+  const formatPacificParts = ms => {
+    const out = {};
+    for (const p of PACIFIC_DT.formatToParts(new Date(ms))) {
+      if (p.type !== 'literal') out[p.type] = p.value;
+    }
+    return out;
+  };
+  const formatPacificDate = ms => {
+    const p = formatPacificParts(ms);
+    return `${p.year}-${p.month}-${p.day}`;
+  };
+  const formatPacificClock = ms => {
+    const p = formatPacificParts(ms);
+    return `${p.hour}:${p.minute}`;
+  };
+  const formatShortDate = ymd => {
+    if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return '6:30 PT';
+    const [, m, d] = ymd.split('-');
+    return `${SHORT_MONTHS[Number(m) - 1] || m} ${Number(d)} · 6:30`;
+  };
+  const pacificWallTimeMs = (ymd, clock = '06:30') => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd || '') || new Date(`${ymd}T00:00:00Z`).toISOString().slice(0, 10) !== ymd) {
+      throw new Error('Date must be a valid YYYY-MM-DD date');
+    }
+    const desired = Date.parse(`${ymd}T${clock}:00Z`);
+    let candidate = desired;
+    for (let i = 0; i < 4; i++) {
+      const p = formatPacificParts(candidate);
+      const wall = Date.parse(`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}Z`);
+      if (wall === desired) return candidate;
+      candidate += desired - wall;
+    }
+    throw new Error(`Could not resolve ${ymd} ${clock} in Pacific time`);
+  };
+  const shiftWeekday = (ymd, delta) => {
+    const base = /^\d{4}-\d{2}-\d{2}$/.test(ymd || '') ? ymd : formatPacificDate(Date.now());
+    const [y, m, d] = base.split('-').map(Number);
+    const step = delta < 0 ? -1 : 1;
+    const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+    do {
+      dt.setUTCDate(dt.getUTCDate() + step);
+    } while (dt.getUTCDay() === 0 || dt.getUTCDay() === 6);
+    return dt.toISOString().slice(0, 10);
+  };
 
   const style = document.createElement('style');
   style.id = 'tv-order-hud-style';
@@ -44,6 +108,56 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     .tv-hud-btn.active { background: #2962ff; border-color: #2962ff; color: #fff; }
     .tv-hud-btn.danger { background: rgba(242, 54, 69, 0.18); border-color: rgba(242, 54, 69, 0.5); color: #ff6b78; }
     .tv-hud-btn.danger:hover { background: #f23645; color: #fff; }
+    .tv-hud-btn.capture { background: rgba(8, 153, 129, 0.2); border-color: rgba(8, 153, 129, 0.55); color: #26d0b1; }
+    .tv-hud-btn.capture:hover { background: #089981; color: #fff; }
+    .tv-hud-btn:disabled { opacity: 0.5; cursor: wait; }
+    .tv-hud-sep { width: 1px; height: 14px; background: rgba(120,123,134,0.35); margin: 0 1px; }
+    #tv-order-hud-replay-group { display: none; align-items: center; gap: 3px; }
+    .tv-hud-step-btn { padding: 2px 6px; font-size: 12px; line-height: 1.1; }
+    .tv-hud-date-btn { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    #tv-order-hud-replay-pop {
+      position: fixed; z-index: 999999; width: 252px; padding: 10px;
+      background: rgba(19, 23, 34, 0.98); border: 1px solid rgba(120, 123, 134, 0.45);
+      border-radius: 10px; box-shadow: 0 12px 32px rgba(0,0,0,0.65);
+      backdrop-filter: blur(10px);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 12px; color: #d1d4dc; user-select: none;
+    }
+    .tv-hud-cal-nav {
+      display: flex; align-items: center; justify-content: space-between; gap: 4px;
+      margin-bottom: 8px;
+    }
+    .tv-hud-cal-selects { display: flex; align-items: center; gap: 4px; flex: 1; justify-content: center; }
+    .tv-hud-cal-select {
+      background: rgba(42, 46, 57, 0.95); color: #e0e3eb; border: 1px solid rgba(120,123,134,0.35);
+      border-radius: 5px; padding: 2px 4px; font-size: 11.5px; font-weight: 600;
+      font-family: inherit; cursor: pointer; color-scheme: dark;
+    }
+    .tv-hud-cal-select:focus { outline: none; border-color: #2962ff; }
+    .tv-hud-cal-grid {
+      display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px;
+      margin-bottom: 8px; text-align: center;
+    }
+    .tv-hud-cal-dow {
+      font-size: 10px; font-weight: 600; color: #787b86; padding: 3px 0;
+      text-transform: uppercase; letter-spacing: 0.3px;
+    }
+    .tv-hud-cal-day {
+      background: transparent; border: 1px solid transparent; border-radius: 6px;
+      color: #d1d4dc; font-size: 11.5px; font-weight: 500; padding: 5px 0;
+      cursor: pointer; font-variant-numeric: tabular-nums; line-height: 1;
+    }
+    .tv-hud-cal-day:hover { background: rgba(41, 98, 255, 0.28); border-color: rgba(41, 98, 255, 0.6); color: #fff; }
+    .tv-hud-cal-day.muted { color: #50535e; }
+    .tv-hud-cal-day.wknd { color: #6a6d78; }
+    .tv-hud-cal-day.today { border-color: rgba(120, 123, 134, 0.65); }
+    .tv-hud-cal-day.selected { background: #2962ff; border-color: #2962ff; color: #fff; font-weight: 700; }
+    .tv-hud-cal-foot {
+      display: flex; align-items: center; justify-content: space-between; gap: 4px;
+      padding-top: 7px; border-top: 1px solid rgba(120,123,134,0.22);
+    }
+    .tv-hud-cal-hint { font-size: 10px; color: #787b86; }
+    .tv-hud-cal-actions { display: flex; gap: 4px; }
     #tv-order-hud-toast {
       display: none; margin-top: 6px; padding: 5px 9px; max-width: 340px;
       background: rgba(19, 23, 34, 0.95); border: 1px solid rgba(120, 123, 134, 0.4);
@@ -101,7 +215,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
 
   const pill = document.createElement('div');
   pill.id = 'tv-order-hud-pill';
-  pill.title = 'Drag to move · ⇧⌥+Click any candle or price to place an order';
+  pill.title = 'Drag to move · ⇧⌥+Click for orders · ⇧⌥D for Replay 6:30 AM PT';
   const dot = document.createElement('span');
   dot.className = 'tv-hud-dot';
   const label = document.createElement('span');
@@ -110,6 +224,52 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   lockBtn.className = 'tv-hud-btn';
   lockBtn.style.display = 'none';
   lockBtn.title = 'Toggle Live order lock';
+
+  const replayGroup = document.createElement('span');
+  replayGroup.id = 'tv-order-hud-replay-group';
+  const replaySep = document.createElement('span');
+  replaySep.className = 'tv-hud-sep';
+  const prevDayBtn = document.createElement('button');
+  prevDayBtn.className = 'tv-hud-btn tv-hud-step-btn';
+  prevDayBtn.textContent = '‹';
+  prevDayBtn.title = 'Previous weekday · 6:30 AM PT';
+  const dateBtn = document.createElement('button');
+  dateBtn.id = 'tv-order-hud-replay-date';
+  dateBtn.className = 'tv-hud-btn tv-hud-date-btn';
+  dateBtn.textContent = '6:30 PT';
+  dateBtn.title = 'Switch Replay date to 6:30 AM Pacific (⇧⌥D)';
+  const nextDayBtn = document.createElement('button');
+  nextDayBtn.className = 'tv-hud-btn tv-hud-step-btn';
+  nextDayBtn.textContent = '›';
+  nextDayBtn.title = 'Next weekday · 6:30 AM PT';
+  const captureBtn = document.createElement('button');
+  captureBtn.id = 'tv-order-hud-capture';
+  captureBtn.className = 'tv-hud-btn capture';
+  captureBtn.textContent = 'Capture';
+  captureBtn.title = 'Capture & save Replay day to trading app';
+  const setCaptureBusy = busy => {
+    captureBusy = !!busy;
+    captureBtn.disabled = captureBusy;
+    captureBtn.textContent = captureBusy ? 'Capturing…' : 'Capture';
+  };
+  captureBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    if (captureBusy || replayBusy) return;
+    const api = window.__tvOrderButtons;
+    if (!api?.submit) {
+      toast('Order service link unavailable', 'err');
+      return;
+    }
+    setCaptureBusy(true);
+    toast(`Capturing ${currentReplayDateYmd || 'replay'} backtest…`, 'ok');
+    api.submit({
+      id: crypto.randomUUID(),
+      action: 'capture-backtest',
+      date: currentReplayDateYmd || null,
+    });
+  });
+  replayGroup.append(replaySep, prevDayBtn, dateBtn, nextDayBtn, captureBtn);
+
   const cancelBtn = document.createElement('button');
   cancelBtn.className = 'tv-hud-btn danger';
   cancelBtn.textContent = 'Cancel All';
@@ -125,7 +285,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
       toast(err.message, 'err');
     }
   });
-  pill.append(dot, label, lockBtn, cancelBtn);
+  pill.append(dot, label, lockBtn, replayGroup, cancelBtn);
 
   const toastEl = document.createElement('div');
   toastEl.id = 'tv-order-hud-toast';
@@ -158,7 +318,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   // Drag pill to reposition
   let drag = null;
   const onDragStart = e => {
-    if (e.target.tagName === 'BUTTON') return;
+    if (e.target.tagName === 'BUTTON' || e.target.tagName === 'INPUT') return;
     const r = root.getBoundingClientRect();
     drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
   };
@@ -180,22 +340,350 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   window.addEventListener('mousemove', onDragMove, true);
   window.addEventListener('mouseup', onDragEnd, true);
 
+  const getReplayController = async () => {
+    const api = window.TradingViewApi;
+    if (!api) return null;
+    if (api._replayApi) return { controller: api._replayApi, modern: false };
+    if (cachedReplayCtrl) return { controller: cachedReplayCtrl, modern: true };
+    if (typeof api._loadReplayController === 'function') {
+      const loaded = await api._loadReplayController();
+      if (loaded?.controller) {
+        cachedReplayCtrl = loaded.controller;
+        return { controller: cachedReplayCtrl, modern: true };
+      }
+    }
+    return null;
+  };
+
+  const readReplayStateSync = isReplayBroker => {
+    try {
+      const api = window.TradingViewApi;
+      if (!api) return { inReplay: false, dateYmd: null };
+      let r = api._replayApi || cachedReplayCtrl;
+      const modern = !api._replayApi;
+      if (!r && isReplayBroker && !loadingReplayCtrl && typeof api._loadReplayController === 'function') {
+        loadingReplayCtrl = true;
+        getReplayController().catch(() => {}).finally(() => { loadingReplayCtrl = false; });
+      }
+      if (!r) return { inReplay: !!isReplayBroker, dateYmd: currentReplayDateYmd };
+      const started = !!unwrap(r.isReplayStarted?.());
+      const curSec = Number(unwrap(modern ? r.replayCurrentDate?.() : r.currentDate?.()));
+      const dateYmd = started && Number.isFinite(curSec) && curSec > 0 ? formatPacificDate(curSec * 1000) : null;
+      return { inReplay: !!isReplayBroker || started, dateYmd };
+    } catch {
+      return { inReplay: !!isReplayBroker, dateYmd: currentReplayDateYmd };
+    }
+  };
+
+  const setReplayBusy = busy => {
+    replayBusy = busy;
+    prevDayBtn.disabled = busy;
+    dateBtn.disabled = busy;
+    nextDayBtn.disabled = busy;
+  };
+
+  const closeReplayPop = () => {
+    activeReplayPop?.remove();
+    activeReplayPop = null;
+  };
+
+  const jumpReplayTo630 = async (ymd, { force = false } = {}) => {
+    if (replayBusy) return { ok: false, error: 'Replay jump already in progress' };
+    let targetMs;
+    try {
+      targetMs = pacificWallTimeMs(ymd, '06:30');
+    } catch (err) {
+      toast(err.message, 'err');
+      return { ok: false, error: err.message };
+    }
+    setReplayBusy(true);
+    try {
+      const rp = await getReplayController();
+      if (!rp?.controller) throw new Error('Replay controller unavailable');
+      const { controller: r, modern } = rp;
+      const chartWidget = window.TradingViewApi?._activeChartWidgetWV?.value?.()?._chartWidget;
+      if (!chartWidget) throw new Error('Active chart unavailable');
+      if (modern) {
+        const avail = r.replayAvailability?.()?.get?.(chartWidget.model().id());
+        if (avail && !avail.isAvailable) throw new Error('Replay unavailable for this symbol/timeframe');
+      } else if (typeof r.isReplayAvailable === 'function' && !unwrap(r.isReplayAvailable())) {
+        throw new Error('Replay unavailable for this symbol/timeframe');
+      }
+
+      const hasExec = modern && !!r.tradingUIController?.()?.isTradingReplaySessionHasExecutions?.();
+      if (hasExec && !force) {
+        if (pendingReplayConfirm && pendingReplayConfirm.date === ymd && Date.now() < pendingReplayConfirm.expiresAt) {
+          pendingReplayConfirm = null;
+        } else {
+          pendingReplayConfirm = { date: ymd, expiresAt: Date.now() + 6000 };
+          toast(`Replay has trades · Click again to jump to ${ymd} 06:30 PT`, 'err');
+          return { ok: false, needsConfirm: true };
+        }
+      } else {
+        pendingReplayConfirm = null;
+      }
+
+      if (unwrap(r.isAutoplayStarted?.())) {
+        await r.toggleAutoplay?.();
+        await sleep(120);
+      }
+
+      toast(`Jumping Replay to ${ymd} 06:30 PT…`, 'ok');
+      if (modern) {
+        await r.showReplayToolbar(false);
+        await r.selectDate(chartWidget, targetMs);
+      } else {
+        await r.showReplayToolbar();
+        await r.selectDate(targetMs);
+      }
+
+      let landed = null;
+      for (let i = 0; i < 32; i++) {
+        await sleep(250);
+        const started = !!unwrap(r.isReplayStarted?.());
+        const curSec = Number(unwrap(modern ? r.replayCurrentDate?.() : r.currentDate?.()));
+        const series = chartWidget.model?.()?.mainSeries?.();
+        const loading = !!series?.isLoading?.();
+        const lastSec = Number(series?.bars?.()?.last?.()?.value?.[0]);
+        if (started && Number.isFinite(curSec) && curSec > 0) {
+          const curMs = curSec * 1000;
+          landed = { curMs, lastMs: Number.isFinite(lastSec) ? lastSec * 1000 : null, loading };
+          if (!loading && curMs < targetMs && curMs >= targetMs - 60_000) break;
+        }
+      }
+
+      if (!landed) throw new Error(`Replay did not load ${ymd} 06:30 PT`);
+      currentReplayDateYmd = formatPacificDate(landed.curMs);
+      refreshStatus();
+      if (landed.curMs < targetMs && landed.curMs >= targetMs - 60_000) {
+        const lastInfo = landed.lastMs ? ` · last bar ${formatPacificClock(landed.lastMs)}` : '';
+        toast(`REPLAY · ${ymd} · Ready for 06:30 PT${lastInfo}`, 'ok');
+        return { ok: true, date: ymd, targetMs, currentMs: landed.curMs, lastBarMs: landed.lastMs };
+      }
+      const actualDate = formatPacificDate(landed.curMs);
+      const actualClock = formatPacificClock(landed.curMs);
+      toast(`REPLAY · Landed at ${actualDate} ${actualClock} PT (no 06:30 bar?)`, 'err');
+      return { ok: false, date: ymd, targetMs, currentMs: landed.curMs, actual: `${actualDate} ${actualClock}` };
+    } catch (err) {
+      toast(`REPLAY · ${err.message}`, 'err');
+      return { ok: false, error: err.message };
+    } finally {
+      setReplayBusy(false);
+    }
+  };
+
+  const openReplayPicker = () => {
+    if (activeReplayPop) {
+      closeReplayPop();
+      return;
+    }
+    closeMenu();
+    const todayYmd = formatPacificDate(Date.now());
+    const initialYmd = currentReplayDateYmd || todayYmd;
+    let [viewYear, viewMonth] = initialYmd.split('-').map(Number); // viewMonth: 1..12
+
+    const pop = document.createElement('div');
+    pop.id = 'tv-order-hud-replay-pop';
+
+    const hdr = document.createElement('div');
+    hdr.className = 'tv-hud-menu-hdr';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = 'Jump Replay · 6:30 AM PT';
+    const escHint = document.createElement('span');
+    escHint.textContent = '⇧⌥D · ESC';
+    escHint.style.fontWeight = '400';
+    escHint.style.color = '#787b86';
+    hdr.append(titleSpan, escHint);
+
+    const nav = document.createElement('div');
+    nav.className = 'tv-hud-cal-nav';
+    const prevMoBtn = document.createElement('button');
+    prevMoBtn.className = 'tv-hud-btn tv-hud-step-btn';
+    prevMoBtn.textContent = '‹';
+    prevMoBtn.title = 'Previous month';
+    const nextMoBtn = document.createElement('button');
+    nextMoBtn.className = 'tv-hud-btn tv-hud-step-btn';
+    nextMoBtn.textContent = '›';
+    nextMoBtn.title = 'Next month';
+
+    const selectsWrap = document.createElement('div');
+    selectsWrap.className = 'tv-hud-cal-selects';
+    const monthSel = document.createElement('select');
+    monthSel.className = 'tv-hud-cal-select';
+    SHORT_MONTHS.forEach((name, idx) => {
+      const opt = document.createElement('option');
+      opt.value = String(idx + 1);
+      opt.textContent = name;
+      monthSel.appendChild(opt);
+    });
+    const yearSel = document.createElement('select');
+    yearSel.className = 'tv-hud-cal-select';
+    const curYear = Number(todayYmd.slice(0, 4));
+    const minYear = Math.min(curYear - 5, viewYear - 2);
+    const maxYear = Math.max(curYear + 1, viewYear + 1);
+    for (let y = minYear; y <= maxYear; y++) {
+      const opt = document.createElement('option');
+      opt.value = String(y);
+      opt.textContent = String(y);
+      yearSel.appendChild(opt);
+    }
+    selectsWrap.append(monthSel, yearSel);
+    nav.append(prevMoBtn, selectsWrap, nextMoBtn);
+
+    const grid = document.createElement('div');
+    grid.className = 'tv-hud-cal-grid';
+
+    const pickDate = ymd => {
+      closeReplayPop();
+      void jumpReplayTo630(ymd);
+    };
+
+    const pad2 = n => String(n).padStart(2, '0');
+    const renderMonth = () => {
+      monthSel.value = String(viewMonth);
+      yearSel.value = String(viewYear);
+      grid.textContent = '';
+      for (const dow of ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa']) {
+        const el = document.createElement('div');
+        el.className = 'tv-hud-cal-dow';
+        el.textContent = dow;
+        grid.appendChild(el);
+      }
+      const firstDow = new Date(Date.UTC(viewYear, viewMonth - 1, 1)).getUTCDay();
+      const daysInMonth = new Date(Date.UTC(viewYear, viewMonth, 0)).getUTCDate();
+      const prevMonthDays = new Date(Date.UTC(viewYear, viewMonth - 1, 0)).getUTCDate();
+      const prevYear = viewMonth === 1 ? viewYear - 1 : viewYear;
+      const prevMo = viewMonth === 1 ? 12 : viewMonth - 1;
+      const nextYear = viewMonth === 12 ? viewYear + 1 : viewYear;
+      const nextMo = viewMonth === 12 ? 1 : viewMonth + 1;
+
+      const totalCells = Math.ceil((firstDow + daysInMonth) / 7) * 7;
+      for (let i = 0; i < totalCells; i++) {
+        let y = viewYear;
+        let m = viewMonth;
+        let d;
+        let isMuted = false;
+        if (i < firstDow) {
+          y = prevYear;
+          m = prevMo;
+          d = prevMonthDays - firstDow + i + 1;
+          isMuted = true;
+        } else if (i >= firstDow + daysInMonth) {
+          y = nextYear;
+          m = nextMo;
+          d = i - (firstDow + daysInMonth) + 1;
+          isMuted = true;
+        } else {
+          d = i - firstDow + 1;
+        }
+        const ymd = `${y}-${pad2(m)}-${pad2(d)}`;
+        const dow = i % 7;
+        const btn = document.createElement('button');
+        const classes = ['tv-hud-cal-day'];
+        if (isMuted) classes.push('muted');
+        else if (dow === 0 || dow === 6) classes.push('wknd');
+        if (ymd === todayYmd) classes.push('today');
+        if (ymd === currentReplayDateYmd) classes.push('selected');
+        btn.className = classes.join(' ');
+        btn.textContent = String(d);
+        btn.title = `${ymd} · 6:30 AM PT`;
+        btn.addEventListener('click', e => {
+          e.stopPropagation();
+          pickDate(ymd);
+        });
+        grid.appendChild(btn);
+      }
+    };
+
+    prevMoBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      viewMonth--;
+      if (viewMonth < 1) { viewMonth = 12; viewYear--; }
+      renderMonth();
+    });
+    nextMoBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      viewMonth++;
+      if (viewMonth > 12) { viewMonth = 1; viewYear++; }
+      renderMonth();
+    });
+    monthSel.addEventListener('change', e => {
+      e.stopPropagation();
+      viewMonth = Number(monthSel.value);
+      renderMonth();
+    });
+    yearSel.addEventListener('change', e => {
+      e.stopPropagation();
+      viewYear = Number(yearSel.value);
+      renderMonth();
+    });
+
+    const foot = document.createElement('div');
+    foot.className = 'tv-hud-cal-foot';
+    const hint = document.createElement('span');
+    hint.className = 'tv-hud-cal-hint';
+    hint.textContent = 'Stops right before 6:30';
+    const actions = document.createElement('div');
+    actions.className = 'tv-hud-cal-actions';
+    const qToday = document.createElement('button');
+    qToday.className = 'tv-hud-btn';
+    qToday.textContent = 'Today';
+    qToday.addEventListener('click', e => {
+      e.stopPropagation();
+      pickDate(todayYmd);
+    });
+    actions.append(qToday);
+    foot.append(hint, actions);
+
+    renderMonth();
+    pop.append(hdr, nav, grid, foot);
+    document.body.appendChild(pop);
+
+    const pr = pill.getBoundingClientRect();
+    const pw = pop.offsetWidth || 252;
+    const ph = pop.offsetHeight || 268;
+    const left = Math.max(8, Math.min(window.innerWidth - pw - 8, pr.left));
+    const above = pr.top - ph - 8;
+    const top = above >= 8 ? above : Math.min(window.innerHeight - ph - 8, pr.bottom + 8);
+    pop.style.left = left + 'px';
+    pop.style.top = top + 'px';
+    activeReplayPop = pop;
+  };
+
+  prevDayBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    closeReplayPop();
+    const target = shiftWeekday(currentReplayDateYmd, -1);
+    void jumpReplayTo630(target);
+  });
+  dateBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    openReplayPicker();
+  });
+  nextDayBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    closeReplayPop();
+    const target = shiftWeekday(currentReplayDateYmd, 1);
+    void jumpReplayTo630(target);
+  });
+
   const readBrokerState = () => {
     try {
       const trading = window.TradingViewApi?._tradingService?.trading();
       const broker = trading?.activeBroker();
       const sym = trading?.linking?.()?.value?.()?.symbol || '';
       const shortSym = sym.includes(':') ? sym.split(':').pop() : sym;
-      if (!broker?.isConnected?.()) return { connected: false, text: 'NO BROKER', color: '#787b86', isLive: false };
+      if (!broker?.isConnected?.()) return { connected: false, text: 'NO BROKER', color: '#787b86', isLive: false, isReplayBroker: false };
       const id = broker.metainfo().id;
       const title = broker.metainfo().title;
       const acctType = broker.currentAccountType();
       const isLive = acctType === 'live';
-      const tag = id === 'REPLAYBROKER' ? 'REPLAY' : id === 'Paper' ? 'PAPER' : isLive ? `LIVE · ${title}` : `${title} DEMO`;
-      const color = id === 'REPLAYBROKER' ? '#2962ff' : isLive ? (liveLocked ? '#f59e0b' : '#f23645') : '#089981';
-      return { connected: true, text: shortSym ? `${tag} · ${shortSym}` : tag, color, isLive };
+      const isReplayBroker = id === 'REPLAYBROKER';
+      const tag = isReplayBroker ? 'REPLAY' : id === 'Paper' ? 'PAPER' : isLive ? `LIVE · ${title}` : `${title} DEMO`;
+      const color = isReplayBroker ? '#2962ff' : isLive ? (liveLocked ? '#f59e0b' : '#f23645') : '#089981';
+      return { connected: true, text: shortSym ? `${tag} · ${shortSym}` : tag, color, isLive, isReplayBroker };
     } catch {
-      return { connected: false, text: 'LOADING', color: '#787b86', isLive: false };
+      return { connected: false, text: 'LOADING', color: '#787b86', isLive: false, isReplayBroker: false };
     }
   };
 
@@ -209,6 +697,17 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
       lockBtn.className = 'tv-hud-btn' + (liveLocked ? '' : ' danger');
     } else {
       lockBtn.style.display = 'none';
+    }
+    const rp = readReplayStateSync(s.isReplayBroker);
+    if (rp.dateYmd) currentReplayDateYmd = rp.dateYmd;
+    if (rp.inReplay) {
+      replayGroup.style.display = 'inline-flex';
+      dateBtn.textContent = formatShortDate(currentReplayDateYmd);
+      dateBtn.title = currentReplayDateYmd
+        ? `Replay ${currentReplayDateYmd} · Click or press ⇧⌥D to jump to 6:30 AM PT`
+        : 'Switch Replay date to 6:30 AM Pacific (⇧⌥D)';
+    } else {
+      replayGroup.style.display = 'none';
     }
   };
   refreshStatus();
@@ -332,13 +831,14 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     activeMenu = menu;
   };
 
-  const isMenuClick = e => e.isTrusted && e.button === 0 && e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.target?.closest?.('#tv-order-hud-root, #tv-order-hud-menu');
+  const isMenuClick = e => e.isTrusted && e.button === 0 && e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.target?.closest?.('#tv-order-hud-root, #tv-order-hud-menu, #tv-order-hud-replay-pop');
 
   const onMenuPointerDown = e => {
     if (!isMenuClick(e)) return;
     if (document.activeElement?.matches('input,textarea,[contenteditable="true"]')) return;
     e.preventDefault();
     e.stopImmediatePropagation();
+    closeReplayPop();
     openCursorMenu(e.clientX, e.clientY);
   };
 
@@ -350,10 +850,21 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
 
   const onDocClick = e => {
     if (activeMenu && !e.target?.closest?.('#tv-order-hud-menu')) closeMenu();
+    if (activeReplayPop && !e.target?.closest?.('#tv-order-hud-replay-pop, #tv-order-hud-replay-date')) closeReplayPop();
   };
 
   const onKeyDown = e => {
-    if (e.key === 'Escape' && activeMenu) { e.preventDefault(); closeMenu(); }
+    if (e.key === 'Escape') {
+      if (activeMenu) { e.preventDefault(); closeMenu(); }
+      if (activeReplayPop) { e.preventDefault(); closeReplayPop(); }
+      return;
+    }
+    if (e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyD') {
+      if (document.activeElement?.matches('input,textarea,[contenteditable="true"]')) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      openReplayPicker();
+    }
   };
 
   document.addEventListener('pointerdown', onMenuPointerDown, true);
@@ -366,10 +877,15 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     ownerId,
     toast,
     setLiveLocked: locked => { liveLocked = !!locked; syncLock(); refreshStatus(); },
+    setCaptureBusy,
+    openReplayPicker,
+    jumpReplayTo630,
+    helpers: { pacificWallTimeMs, shiftWeekday, formatPacificDate, formatShortDate },
     dispose() {
       clearInterval(statusInterval);
       clearTimeout(toastTimer);
       closeMenu();
+      closeReplayPop();
       pill.removeEventListener('mousedown', onDragStart);
       window.removeEventListener('mousemove', onDragMove, true);
       window.removeEventListener('mouseup', onDragEnd, true);

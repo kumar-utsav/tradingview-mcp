@@ -12,11 +12,11 @@ once the trading date and ticker are known.
 Before every new capture or explicit RR amendment, read [the shared capture RR policy](/Users/utsav/Projects/tradingview-mcp/workflows/capture-rr.md). It governs each entry/add’s buffered retest SL, Initial RR, best-exit Final RR, every FIFO-allocated scale-out/closing-fill RR, Details fields and independent API verification. It supersedes older stop/target/RR instructions below; legacy sealed packs keep their recorded policy.
 
 
-Create new capture runs on Ubuntu under `/home/seungja/Projects/tradingview-mcp/captures/journal/YYYY-MM-DD-run-id/`.
+Create new capture runs locally under `/Users/utsav/Projects/tradingview-mcp/captures/journal/YYYY-MM-DD-run-id/`.
 Never create capture folders, screenshots, notes or audit files on the Desktop.
 Keep unfinished packs for recovery; delete completed packs only after API verification.
 
-Run new capture commands on `ubuntu_server_ts` using the [Ubuntu workflow](/Users/utsav/Projects/tradingview-mcp/workflows/ubuntu-capture.md). Read the maintained
+Run new capture commands locally on the Mac from `/Users/utsav/Projects/tradingview-mcp` with `node --env-file=.env`. Read the maintained
 [capture-journal.md](/Users/utsav/Projects/tradingview-mcp/workflows/capture-journal.md).
 Keep disposable scripts and audits in the OS temporary directory.
 
