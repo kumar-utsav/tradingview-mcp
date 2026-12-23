@@ -39,3 +39,30 @@ test('modern replay capture resolves the paused active chart facade when the leg
  started=false;await assert.rejects(async()=>run(),/Pause an active replay/);started=true;
  facadeAvailable=false;await assert.rejects(async()=>run(),/filled-order report unavailable/);
 });
+
+test('modern replay capture falls back to activeReplayStrategyFacade when TradingView shares a same-symbol strategy across collapsed panes',async()=>{
+ const {replaySnapshotExpression}=await import('../src/core/replay-capture.js');
+ const vm=await import('node:vm');
+ const report={position:{qty:0},filledOrders:[{id:'shared-pane-fill'}],serviceInfo:{symbolToAccountRate:1}};
+ const model={id:()=>'active-model',mainSeries:()=>({symbolInfo:()=>({type:'futures',minmov:1,pricescale:4,pointvalue:5,currency_code:'USD'})})};
+ const chart={symbolExt:()=>({full_name:'CME_MINI:MES1!'}),resolution:()=>2,_chartWidget:{model:()=>model}};
+ const emptyFacade={reportData:()=>null,recoveryState:()=>null};
+ const sharedFacade={reportData:()=>report,recoveryState:()=>({saved:true})};
+ let hostActiveId='active-model';
+ const controller={
+  isReplayStarted:()=>({value:()=>true}),
+  isAutoplayStarted:()=>({value:()=>false}),
+  replayCurrentDate:()=>({value:()=>456}),
+  tradingUIController:()=>({
+   _replayTradingHost:{activeChartId:()=>hostActiveId},
+   replayStrategyFacadesPerChartModelId:()=>new Map([['active-model',emptyFacade],['hidden-model',sharedFacade]]),
+   activeReplayStrategyFacade:()=>sharedFacade,
+  }),
+ };
+ const run=()=>vm.runInNewContext(replaySnapshotExpression,{window:{TradingViewApi:{_activeChartWidgetWV:{value:()=>chart},_replayApi:null,_loadReplayController:async()=>({controller})}},location:{pathname:'/chart/modern'}});
+ const snapshot=await run();
+ assert.equal(snapshot.report.filledOrders[0].id,'shared-pane-fill');
+ assert.deepEqual(snapshot.recovery_state,{saved:true});
+ hostActiveId='other-pane-model';
+ await assert.rejects(async()=>run(),/filled-order report unavailable/);
+});

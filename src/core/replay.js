@@ -175,7 +175,12 @@ export async function status({ _deps } = {}) {
       if (!r) throw Error('Replay controller unavailable; replay state could not be determined');
       const unwrap = v => v && typeof v.value === 'function' ? v.value() : v;
       const chartId = api._activeChartWidgetWV.value()._chartWidget.model().id();
-      const report = r.tradingUIController()?.replayStrategyFacadesPerChartModelId()?.get(chartId)?.reportData();
+      const ui = r.tradingUIController?.();
+      const directReport = ui?.replayStrategyFacadesPerChartModelId?.()?.get(chartId)?.reportData?.();
+      const activeHostId = ui?._replayTradingHost?.activeChartId?.();
+      const report = directReport || ((activeHostId == null || activeHostId === chartId)
+        ? ui?.activeReplayStrategyFacade?.()?.reportData?.()
+        : null);
       return {
         success: true,
         is_replay_available: r.replayAvailability().get(chartId)?.isAvailable ?? null,

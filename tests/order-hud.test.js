@@ -176,7 +176,7 @@ function createHudHarness({ modern = true, isReplayStarted = true, isAutoplaySta
   });
 
   vm.runInContext(`(${installOrderHud.toString()})('test-owner', [4, 3, 2, 1], {})`, context);
-  return { hud: windowObj.__tvOrderHud, windowObj, state, elementsById, dispose: () => windowObj.__tvOrderHud?.dispose() };
+  return { hud: windowObj.__tvOrderHud, windowObj, winListeners, state, elementsById, dispose: () => windowObj.__tvOrderHud?.dispose() };
 }
 
 test('HUD Pacific wall time resolves 6:30 AM across PDT and PST and rejects invalid dates', () => {
@@ -221,16 +221,11 @@ test('HUD jumpReplayTo630 selects exact 06:30 PT timestamp, pauses autoplay, and
   }
 });
 
-test('HUD jumpReplayTo630 requires confirmation click when replay session has executions', async () => {
+test('HUD jumpReplayTo630 jumps immediately even when replay session has executions', async () => {
   const { hud, state, dispose } = createHudHarness({ hasExecutions: true });
   try {
-    const first = await hud.jumpReplayTo630('2026-09-08');
-    assert.equal(first.ok, false);
-    assert.equal(first.needsConfirm, true);
-    assert.equal(state.selectCalls.length, 0);
-
-    const second = await hud.jumpReplayTo630('2026-09-08');
-    assert.equal(second.ok, true);
+    const res = await hud.jumpReplayTo630('2026-09-08');
+    assert.equal(res.ok, true);
     assert.equal(state.selectCalls.length, 1);
   } finally {
     dispose();
@@ -285,4 +280,77 @@ test('HUD Capture button submits capture-backtest request, disables while busy, 
   } finally {
     dispose();
   }
+});
+
+test('HUD shiftMonth moves by one month, clamps month-end, wraps years, and snaps weekends to an in-month weekday', () => {
+  const { hud, dispose } = createHudHarness();
+  try {
+    const { shiftMonth } = hud.helpers;
+    assert.equal(shiftMonth('2026-12-10', -1), '2026-11-10'); // Tue
+    assert.equal(shiftMonth('2026-11-10', 1), '2026-12-10');  // Thu
+    assert.equal(shiftMonth('2026-03-31', -1), '2026-02-27'); // Feb 28 2026 is Sat -> Fri Feb 27
+    assert.equal(shiftMonth('2026-09-01', -1), '2026-08-03'); // Aug 1 2026 is Sat -> Mon Aug 3
+    assert.equal(shiftMonth('2026-06-30', -1), '2026-05-29'); // May 30 2026 is Sat -> Fri May 29
+    assert.equal(shiftMonth('2026-06-12', 1), '2026-07-13');  // Jul 12 2026 is Sun -> Mon Jul 13
+    assert.equal(shiftMonth('2026-01-15', -1), '2025-12-15'); // Year wrap backward
+    assert.equal(shiftMonth('2026-12-15', 1), '2027-01-15');  // Year wrap forward
+  } finally {
+    dispose();
+  }
+});
+
+test('HUD prev/next month buttons jump replay to 6:30 AM PT one month back or forward', async () => {
+  const { state, elementsById, dispose } = createHudHarness({ modern: false, initialSec: 1788787799 }); // 2026-09-07
+  try {
+    const prevMo = elementsById.get('tv-order-hud-prev-month');
+    const nextMo = elementsById.get('tv-order-hud-next-month');
+    assert.ok(prevMo && nextMo, 'prev/next month buttons should render');
+    assert.equal(prevMo.textContent, '«');
+    assert.equal(nextMo.textContent, '»');
+
+    prevMo.dispatch('click');
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(state.selectCalls.length, 1);
+    assert.equal(state.selectCalls[0][0], Date.parse('2026-08-07T13:30:00Z'));
+
+    nextMo.dispatch('click');
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(state.selectCalls.length, 2);
+    assert.equal(state.selectCalls[1][0], Date.parse('2026-09-07T13:30:00Z'));
+  } finally {
+    dispose();
+  }
+});
+
+test('HUD clamps its position back into the viewport on window resize', () => {
+  const { windowObj, winListeners, elementsById, dispose } = createHudHarness();
+  try {
+    const root = elementsById.get('tv-order-hud-root');
+    root.style.left = '536px';
+    root.style.top = '1290px';
+    root.style.bottom = 'auto';
+    windowObj.innerWidth = 1736;
+    windowObj.innerHeight = 1054;
+    for (const fn of winListeners.get('resize') || []) fn();
+    assert.ok(parseFloat(root.style.top) <= 1054 - 32, `expected top to clamp inside 1054px height, got ${root.style.top}`);
+    assert.equal(root.style.left, '536px');
+  } finally {
+    dispose();
+  }
+});
+
+test('extractCaptureError preserves the real error message instead of stack trace frames', async () => {
+  const { extractCaptureError } = await import('../scripts/order-buttons.mjs');
+  assert.equal(
+    extractCaptureError('Error: Replay filled-order report unavailable\n    at <anonymous>:14:58\n', ''),
+    'Error: Replay filled-order report unavailable',
+  );
+  assert.equal(
+    extractCaptureError('API /backtest/638/rr-metrics: 409\n', ''),
+    'API /backtest/638/rr-metrics: 409',
+  );
+  assert.equal(
+    extractCaptureError('(node:123) ExperimentalWarning: foo\nError: Boom\n    at bar (file:///x.mjs:1:2)\nNode.js v22.0.0\n', ''),
+    'Error: Boom',
+  );
 });

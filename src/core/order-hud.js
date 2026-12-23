@@ -26,7 +26,6 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   let currentReplayDateYmd = null;
   let replayBusy = false;
   let captureBusy = false;
-  let pendingReplayConfirm = null;
 
   const PACIFIC_DT = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/Los_Angeles',
@@ -81,6 +80,20 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
       dt.setUTCDate(dt.getUTCDate() + step);
     } while (dt.getUTCDay() === 0 || dt.getUTCDay() === 6);
     return dt.toISOString().slice(0, 10);
+  };
+  const shiftMonth = (ymd, delta) => {
+    const base = /^\d{4}-\d{2}-\d{2}$/.test(ymd || '') ? ymd : formatPacificDate(Date.now());
+    const [y, m, d] = base.split('-').map(Number);
+    const step = delta < 0 ? -1 : 1;
+    const totalMonths = y * 12 + (m - 1) + step;
+    const ty = Math.floor(totalMonths / 12);
+    const tm = ((totalMonths % 12) + 12) % 12 + 1;
+    const lastDay = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
+    let td = Math.min(d, lastDay);
+    const dow = new Date(Date.UTC(ty, tm - 1, td, 12, 0, 0)).getUTCDay();
+    if (dow === 6) td = td > 1 ? td - 1 : td + 2;
+    else if (dow === 0) td = td < lastDay ? td + 1 : td - 2;
+    return `${String(ty).padStart(4, '0')}-${String(tm).padStart(2, '0')}-${String(td).padStart(2, '0')}`;
   };
 
   const style = document.createElement('style');
@@ -229,6 +242,11 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   replayGroup.id = 'tv-order-hud-replay-group';
   const replaySep = document.createElement('span');
   replaySep.className = 'tv-hud-sep';
+  const prevMonthBtn = document.createElement('button');
+  prevMonthBtn.id = 'tv-order-hud-prev-month';
+  prevMonthBtn.className = 'tv-hud-btn tv-hud-step-btn';
+  prevMonthBtn.textContent = '«';
+  prevMonthBtn.title = 'Previous month · 6:30 AM PT';
   const prevDayBtn = document.createElement('button');
   prevDayBtn.className = 'tv-hud-btn tv-hud-step-btn';
   prevDayBtn.textContent = '‹';
@@ -242,6 +260,11 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   nextDayBtn.className = 'tv-hud-btn tv-hud-step-btn';
   nextDayBtn.textContent = '›';
   nextDayBtn.title = 'Next weekday · 6:30 AM PT';
+  const nextMonthBtn = document.createElement('button');
+  nextMonthBtn.id = 'tv-order-hud-next-month';
+  nextMonthBtn.className = 'tv-hud-btn tv-hud-step-btn';
+  nextMonthBtn.textContent = '»';
+  nextMonthBtn.title = 'Next month · 6:30 AM PT';
   const captureBtn = document.createElement('button');
   captureBtn.id = 'tv-order-hud-capture';
   captureBtn.className = 'tv-hud-btn capture';
@@ -268,7 +291,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
       date: currentReplayDateYmd || null,
     });
   });
-  replayGroup.append(replaySep, prevDayBtn, dateBtn, nextDayBtn, captureBtn);
+  replayGroup.append(replaySep, prevMonthBtn, prevDayBtn, dateBtn, nextDayBtn, nextMonthBtn, captureBtn);
 
   const cancelBtn = document.createElement('button');
   cancelBtn.className = 'tv-hud-btn danger';
@@ -290,8 +313,25 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   const toastEl = document.createElement('div');
   toastEl.id = 'tv-order-hud-toast';
 
+  const clampPosition = () => {
+    if (!root.style.top && !root.style.left) return;
+    const rect = root.getBoundingClientRect();
+    const w = rect.width || 160;
+    const h = rect.height || 40;
+    const curLeft = parseFloat(root.style.left);
+    const curTop = parseFloat(root.style.top);
+    if (Number.isFinite(curLeft)) {
+      root.style.left = Math.max(8, Math.min(Math.max(8, window.innerWidth - w - 8), curLeft)) + 'px';
+    }
+    if (Number.isFinite(curTop)) {
+      root.style.top = Math.max(8, Math.min(Math.max(8, window.innerHeight - h - 8), curTop)) + 'px';
+      root.style.bottom = 'auto';
+    }
+  };
+
   root.append(pill, toastEl);
   document.body.appendChild(root);
+  clampPosition();
 
   const toast = (text, kind = 'ok') => {
     if (!text) return;
@@ -339,6 +379,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   pill.addEventListener('mousedown', onDragStart);
   window.addEventListener('mousemove', onDragMove, true);
   window.addEventListener('mouseup', onDragEnd, true);
+  window.addEventListener('resize', clampPosition);
 
   const getReplayController = async () => {
     const api = window.TradingViewApi;
@@ -377,9 +418,11 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
 
   const setReplayBusy = busy => {
     replayBusy = busy;
+    prevMonthBtn.disabled = busy;
     prevDayBtn.disabled = busy;
     dateBtn.disabled = busy;
     nextDayBtn.disabled = busy;
+    nextMonthBtn.disabled = busy;
   };
 
   const closeReplayPop = () => {
@@ -387,7 +430,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     activeReplayPop = null;
   };
 
-  const jumpReplayTo630 = async (ymd, { force = false } = {}) => {
+  const jumpReplayTo630 = async ymd => {
     if (replayBusy) return { ok: false, error: 'Replay jump already in progress' };
     let targetMs;
     try {
@@ -408,19 +451,6 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
         if (avail && !avail.isAvailable) throw new Error('Replay unavailable for this symbol/timeframe');
       } else if (typeof r.isReplayAvailable === 'function' && !unwrap(r.isReplayAvailable())) {
         throw new Error('Replay unavailable for this symbol/timeframe');
-      }
-
-      const hasExec = modern && !!r.tradingUIController?.()?.isTradingReplaySessionHasExecutions?.();
-      if (hasExec && !force) {
-        if (pendingReplayConfirm && pendingReplayConfirm.date === ymd && Date.now() < pendingReplayConfirm.expiresAt) {
-          pendingReplayConfirm = null;
-        } else {
-          pendingReplayConfirm = { date: ymd, expiresAt: Date.now() + 6000 };
-          toast(`Replay has trades · Click again to jump to ${ymd} 06:30 PT`, 'err');
-          return { ok: false, needsConfirm: true };
-        }
-      } else {
-        pendingReplayConfirm = null;
       }
 
       if (unwrap(r.isAutoplayStarted?.())) {
@@ -650,6 +680,12 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     activeReplayPop = pop;
   };
 
+  prevMonthBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    closeReplayPop();
+    const target = shiftMonth(currentReplayDateYmd, -1);
+    void jumpReplayTo630(target);
+  });
   prevDayBtn.addEventListener('click', e => {
     e.stopPropagation();
     closeReplayPop();
@@ -664,6 +700,12 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     e.stopPropagation();
     closeReplayPop();
     const target = shiftWeekday(currentReplayDateYmd, 1);
+    void jumpReplayTo630(target);
+  });
+  nextMonthBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    closeReplayPop();
+    const target = shiftMonth(currentReplayDateYmd, 1);
     void jumpReplayTo630(target);
   });
 
@@ -880,7 +922,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     setCaptureBusy,
     openReplayPicker,
     jumpReplayTo630,
-    helpers: { pacificWallTimeMs, shiftWeekday, formatPacificDate, formatShortDate },
+    helpers: { pacificWallTimeMs, shiftWeekday, shiftMonth, formatPacificDate, formatShortDate },
     dispose() {
       clearInterval(statusInterval);
       clearTimeout(toastTimer);
@@ -889,6 +931,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
       pill.removeEventListener('mousedown', onDragStart);
       window.removeEventListener('mousemove', onDragMove, true);
       window.removeEventListener('mouseup', onDragEnd, true);
+      window.removeEventListener('resize', clampPosition);
       document.removeEventListener('pointerdown', onMenuPointerDown, true);
       document.removeEventListener('mousedown', swallowMenuClick, true);
       document.removeEventListener('click', swallowMenuClick, true);

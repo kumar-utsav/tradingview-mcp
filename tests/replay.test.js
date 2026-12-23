@@ -349,6 +349,32 @@ describe('status()', () => {
     assert.equal(result.realized_pnl, 570);
     await assert.rejects(status({ _deps: { evaluate: () => assert.fail('Do not mask connection failures'), getReplayApi: async () => { throw Error('Connection lost'); } } }), /Connection lost/);
   });
+  it('reads modern Replay status from activeReplayStrategyFacade when collapsed panes share a strategy', async () => {
+    const report = { position: { qty: -2 }, performance: { all: { netProfit: 125 } } };
+    const controller = {
+      isReplayStarted: () => ({ value: () => true }),
+      isAutoplayStarted: () => ({ value: () => false }),
+      replayCurrentDate: () => ({ value: () => 1785947639 }),
+      autoplayDelay: () => 100,
+      replayAvailability: () => new Map([['active', { isAvailable: true }]]),
+      tradingUIController: () => ({
+        _replayTradingHost: { activeChartId: () => 'active' },
+        replayStrategyFacadesPerChartModelId: () => new Map([['active', { reportData: () => null }]]),
+        activeReplayStrategyFacade: () => ({ reportData: () => report }),
+      }),
+    };
+    const evaluate = async (expression, options) => {
+      assert.equal(options.awaitPromise, true);
+      return vm.runInNewContext(expression, { window: { TradingViewApi: {
+        _activeChartWidgetWV: { value: () => ({ _chartWidget: { model: () => ({ id: () => 'active' }) } }) },
+        _loadReplayController: async () => ({ controller }),
+      } } });
+    };
+    const getReplayApi = async () => { throw Error('Replay API not available at window.TradingViewApi._replayApi'); };
+    const result = await status({ _deps: { evaluate, getReplayApi } });
+    assert.equal(result.position, -2);
+    assert.equal(result.realized_pnl, 125);
+  });
   it('returns full status object', async () => {
     let callIdx = 0;
     const evaluate = async (expr) => {

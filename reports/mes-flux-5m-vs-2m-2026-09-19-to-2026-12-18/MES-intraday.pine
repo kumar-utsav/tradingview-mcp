@@ -1,0 +1,126 @@
+//@version=6
+// Independent test of the Flux Charts walkthrough. Not the proprietary PAT Backtester.
+// Gap rules adapted from open-source studies by © fluxchart, MPL 2.0
+// https://mozilla.org/MPL/2.0/ • TradingView scripts W4oyz3qC, Uq3MUnBe, XA98pxm4
+strategy("MES 5m + 2m • Flux retest comparison", overlay=true, initial_capital=100000, pyramiding=1, default_qty_type=strategy.fixed, default_qty_value=1, process_orders_on_close=true, margin_long=0, margin_short=0)
+mode = input.string("FVG", "Test", options=["FVG","IFVG","BPR with BOS","BPR direct"])
+width = input.int(5, "Bars on each side of swing", minval=1, maxval=60)
+begin = input.time(timestamp("19 Sep 2026 00:00 -0500"), "Start")
+finish = input.time(timestamp("19 Dec 2026 00:00 -0600"), "End (exclusive)")
+invStart = input.time(timestamp("18 Sep 2026 12:56 -0500"), "IFVG history start", tooltip="Gap formation starts here for both timeframes so the full window can be tested. The free overlay displays only the most recent 1,750 bars.")
+continuations = input.bool(false, "Require successive breaks in the same direction")
+take = input.float(2, "Target %", minval=0.01) / 100
+risk = input.float(1, "Stop %", minval=0.01) / 100
+
+type Zone
+    int side
+    float bottom
+    float top
+    int origin
+    int touched
+    int state = 0
+
+var zones = array.new<Zone>()
+isBpr = str.startswith(mode, "BPR")
+isInv = mode == "IFVG"
+float body = math.abs(close - open)
+float jump = math.max(math.abs(open - close[1]), math.abs(open[1] - close[2]))
+bool rising = close >= open
+bool same = rising == rising[1] and rising == rising[2]
+float a = ta.atr(10)
+float b = ta.atr(20)
+bool volumeOk = ta.sma(volume,5) > ta.sma(volume,15) * 0.5
+bool up = isBpr ? close[1] > open[1] : low > high[2] and close[1] > high[2]
+bool down = isBpr ? not up : high < low[2] and close[1] < low[2]
+float bot = up ? high[2] : high
+float top = up ? low : low[2]
+int dir = up ? 1 : -1
+bool candidate = (up or down) and volumeOk and jump <= a and (top-bot)*(isInv ? 1.25 : 6.0)>a
+if isInv
+    candidate := candidate and same and body[1]*1.25 >= 1.5*(body+body[2])
+if isBpr
+    candidate := jump<=b*0.5 and top-bot>b*0.16 and body[1]>(body+body[2])*0.3
+// Keep the original fixed start for both intervals.
+if candidate and time<finish and (not isInv or time>=invStart)
+    bool merged = false
+    if isBpr
+        for z in zones
+            if z.side == -dir and z.state == 1 and math.min(z.top,top)>math.max(z.bottom,bot)
+                z.state := 2
+                z.top := top
+                z.bottom := bot
+                z.touched := bar_index
+                merged := true
+                break
+    if not merged
+        zones.push(Zone.new(dir,bot,top,bar_index,bar_index))
+
+bool longHit = false
+bool shortHit = false
+if zones.size()>0 and time<finish
+    for j=zones.size()-1 to 0
+        z=zones.get(j)
+        bool bull=z.side==1
+        bool remove=false
+        if isBpr
+            if z.state==0
+                if bull ? math.min(open,close)<z.bottom : math.max(open,close)>z.top
+                    z.state:=1
+                if bull ? low<z.top : high>z.bottom
+                    z.touched:=bar_index
+            else
+                if bull ? high>z.bottom : low<z.top
+                    shortHit:=shortHit or (z.state==2 and bull and close<z.bottom and close<open)
+                    longHit:=longHit or (z.state==2 and not bull and close>z.top and close>open)
+                    z.touched:=bar_index
+                remove:=bull ? high>z.top : low<z.bottom
+        else if isInv and z.state==0
+            if bull ? low<=z.top : high>=z.bottom
+                z.touched:=bar_index
+            if bull ? close<z.bottom : close>z.top
+                remove:=bar_index-z.origin<3
+                z.state:=1
+                z.side:=-z.side
+                z.touched:=bar_index
+        else if bar_index>z.origin and low<=z.top and high>=z.bottom
+            longHit:=longHit or (bull and close>z.top)
+            shortHit:=shortHit or (not bull and close<z.bottom)
+            remove:=true
+        else
+            remove:=bull ? close<z.bottom : close>z.top
+        if remove or bar_index-z.touched>200
+            zones.remove(j)
+
+var float ceiling=na
+var float floorLevel=na
+ph=ta.pivothigh(high,width,width)
+pl=ta.pivotlow(low,width,width)
+if not na(ph)
+    ceiling:=ph
+if not na(pl)
+    floorLevel:=pl
+int broken=0
+if close>ceiling
+    broken:=1
+    ceiling:=na
+else if close<floorLevel
+    broken:=-1
+    floorLevel:=na
+var int armed=0
+var int previous=0
+if time>=begin and time<finish
+    bool direct=mode=="BPR direct"
+    bool buy=longHit and (direct or armed==1)
+    bool sell=shortHit and (direct or armed==-1)
+    if buy or sell
+        armed:=0
+    if buy and strategy.position_size<=0
+        strategy.entry("Long",strategy.long)
+        strategy.exit("XL","Long",stop=math.round_to_mintick(close*(1-risk)),limit=math.round_to_mintick(close*(1+take)))
+    if sell and strategy.position_size>=0
+        strategy.entry("Short",strategy.short)
+        strategy.exit("XS","Short",stop=math.round_to_mintick(close*(1+risk)),limit=math.round_to_mintick(close*(1-take)))
+    if broken!=0
+        armed:=continuations and previous!=broken ? 0 : broken
+if broken!=0
+    previous:=broken

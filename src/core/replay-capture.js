@@ -16,10 +16,19 @@ export const replaySnapshotExpression = `(async () => {
   const unwrap=x=>x&&typeof x.value==='function'?x.value():x;
   if(!replay) throw Error('Replay controller unavailable; replay state could not be determined');
   if(!unwrap(replay.isReplayStarted())||unwrap(replay.isAutoplayStarted())) throw Error('Pause an active replay before capturing');
-  // Scope the ledger to this chart model, never another pane's active facade.
-  const facade=legacy ? replay.replayStrategyFacade()
-    : replay.tradingUIController()?.replayStrategyFacadesPerChartModelId()?.get(chart._chartWidget.model().id());
-  const report=facade&&facade.reportData();
+  // Scope the ledger to this chart model; fall back to TradingView's activeReplayStrategyFacade()
+  // only when the active chart shares a same-symbol replay strategy across collapsed/multi-pane models.
+  const ui=legacy ? null : replay.tradingUIController?.();
+  const chartId=legacy ? null : chart._chartWidget.model().id();
+  const directFacade=legacy ? replay.replayStrategyFacade()
+    : ui?.replayStrategyFacadesPerChartModelId?.()?.get(chartId);
+  const directReport=directFacade&&directFacade.reportData();
+  const activeHostId=ui?._replayTradingHost?.activeChartId?.();
+  const sharedFacade=(!legacy && !directReport && ui?.activeReplayStrategyFacade
+    && (activeHostId==null || activeHostId===chartId))
+    ? ui.activeReplayStrategyFacade() : null;
+  const facade=directReport ? directFacade : (sharedFacade || directFacade);
+  const report=directReport || (facade&&facade.reportData());
   if(!report||!Array.isArray(report.filledOrders)) throw Error('Replay filled-order report unavailable');
   const info=chart._chartWidget.model().mainSeries().symbolInfo();
   return {source:location.pathname,symbol:chart.symbolExt().full_name||chart.symbolExt().symbol,

@@ -1,0 +1,126 @@
+//@version=6
+// Zone detection adapted from Balanced Price Range by © fluxchart, TradingView XA98pxm4.
+// Mozilla Public License 2.0 https://mozilla.org/MPL/2.0/
+// Research strategy for the 2025-12-19 through 2026-12-18 test window.
+strategy("MES 2m • Morning BOS + BPR | 15m EMA", overlay=true, initial_capital=100000, pyramiding=1, default_qty_type=strategy.fixed, default_qty_value=1, process_orders_on_close=true, commission_type=strategy.commission.cash_per_contract, commission_value=0.73, slippage=1, margin_long=0, margin_short=0)
+rr = input.int(2, "Target in R", options=[2,3])
+width = input.int(5, "Bars on each side of swing", minval=1)
+bufferTicks = input.int(1, "Stop buffer in ticks", minval=1)
+slipTicks = input.int(1, "Entry slippage for target math (match Properties)", minval=0)
+intactOnly = input.bool(false, "Skip zones pierced on the retest candle")
+useBias = input.bool(true, "Require confirmed 15m close vs EMA(50)")
+morning = input.bool(true, "Restrict entries through 11:30 AM ET")
+if not (timeframe.isminutes and timeframe.multiplier==2)
+    runtime.error("Use regular 2-minute candles.")
+string tz = "America/New_York"
+int ymd = year(time,tz)*10000 + month(time,tz)*100 + dayofmonth(time,tz)
+int mins = hour(time,tz)*60 + minute(time,tz)
+bool holiday = ymd==20251225 or ymd==20260101 or ymd==20260119 or ymd==20260216 or ymd==20260403 or ymd==20260525 or ymd==20260619 or ymd==20260703 or ymd==20260907 or ymd==20261126
+int cutoff = ymd==20251224 or ymd==20261127 ? 780 : 960
+bool inNY = ymd>=20251219 and ymd<=20261218 and not holiday and not na(time(timeframe.period,"0930-1600:23456",tz)) and mins<cutoff
+bool lastBar = inNY and mins+2>=cutoff
+
+// Use only information available at the OPEN of the signal bar.
+// Read the previous confirmed HTF bar, including its actual close timestamp.
+[biasTime, biasPrice, biasEMA] = request.security(syminfo.tickerid, "15", [time_close[1], close[1], ta.ema(close, 50)[1]], lookahead=barmerge.lookahead_on)
+bool inWindow = not morning or hour(time_close,tz)*60 + minute(time_close,tz) <= 690
+int bias = biasPrice > biasEMA ? 1 : biasPrice < biasEMA ? -1 : 0
+// Keep the electronic session for ATR, pivots and the BPR overlay's zone history.
+type Zone
+    int side
+    float bottom
+    float top
+    int touched
+    int state = 0
+    int formed = na
+
+var zones = array.new<Zone>()
+float body = math.abs(close-open)
+float jump = math.max(math.abs(open-close[1]),math.abs(open[1]-close[2]))
+float atr = ta.atr(20)
+bool up = close[1]>open[1]
+float bot = up ? high[2] : high
+float top = up ? low : low[2]
+int dir = up ? 1 : -1
+if jump<=atr*0.5 and top-bot>atr*0.16 and body[1]>(body+body[2])*0.3
+    bool merged = false
+    for z in zones
+        if z.side == -dir and z.state==1 and math.min(z.top,top)>math.max(z.bottom,bot)
+            z.state:=2
+            z.top:=top
+            z.bottom:=bot
+            z.touched:=bar_index
+            z.formed:=time
+            merged:=true
+            break
+    if not merged
+        zones.push(Zone.new(dir,bot,top,bar_index))
+
+// Iterate backwards for deletion. The oldest qualifying zone wins, as in the study.
+Zone hit = na
+int side = 0
+if zones.size()>0
+    for j=zones.size()-1 to 0
+        z=zones.get(j)
+        bool bull=z.side==1
+        bool remove=false
+        if z.state==0
+            if bull ? math.min(open,close)<z.bottom : math.max(open,close)>z.top
+                z.state:=1
+            if bull ? low<z.top : high>z.bottom
+                z.touched:=bar_index
+        else
+            remove:=bull ? high>z.top : low<z.bottom
+            if bull ? high>z.bottom : low<z.top
+                z.touched:=bar_index
+                bool rejects=bull ? close<z.bottom and close<open : close>z.top and close>open
+                if z.state==2 and rejects and (not intactOnly or not remove)
+                    side:=-z.side
+                    hit:=z
+        if remove or bar_index-z.touched>200
+            zones.remove(j)
+
+var float ceiling=na
+var float floorLevel=na
+ph=ta.pivothigh(high,width,width)
+pl=ta.pivotlow(low,width,width)
+if not na(ph)
+    ceiling:=ph
+if not na(pl)
+    floorLevel:=pl
+int broken=0
+if close>ceiling
+    broken:=1
+    ceiling:=na
+else if close<floorLevel
+    broken:=-1
+    floorLevel:=na
+
+var int armed=0
+var int bosTime=na
+if not inNY or mins==570
+    armed:=0
+    bosTime:=na
+if lastBar
+    strategy.cancel_all()
+    if strategy.position_size!=0
+        strategy.close_all(comment="NY close",immediately=true)
+else if inNY
+    if side!=0 and side==armed
+        if strategy.position_size==0 and inWindow and (not useBias or (side==bias and biasTime<=time))
+            float tick=syminfo.mintick
+            float entry=close+side*slipTicks*tick
+            float stop=math.round_to_mintick((side==1 ? hit.bottom : hit.top)-side*bufferTicks*tick)
+            float target=math.round_to_mintick(entry+rr*(entry-stop))
+            string data=str.tostring(bosTime)+"|"+str.tostring(hit.formed)+"|"+str.tostring(hit.bottom,format.mintick)+"|"+str.tostring(hit.top,format.mintick)+"|"+str.tostring(stop,format.mintick)+"|"+str.tostring(target,format.mintick)+"|"+str.tostring(close,format.mintick)+"|"+str.tostring(biasTime)+"|"+str.tostring(biasPrice,format.mintick)+"|"+str.tostring(biasEMA,"#.########")+"|"+str.tostring(time_close)
+            if side==1
+                strategy.entry("L",strategy.long,comment=data)
+                strategy.exit("XL","L",stop=stop,limit=target,comment_profit="Target",comment_loss="Stop")
+            else
+                strategy.entry("S",strategy.short,comment=data)
+                strategy.exit("XS","S",stop=stop,limit=target,comment_profit="Target",comment_loss="Stop")
+        armed:=0
+    // Only a later bar may trade this break. Opposite signals cannot close a trade.
+    if broken!=0
+        armed:=broken
+        bosTime:=time

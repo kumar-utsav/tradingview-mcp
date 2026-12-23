@@ -369,6 +369,20 @@ export function formatCaptureToast(result) {
   return `Saved ${tradesLabel} (${result.date})${pnl}`;
 }
 
+export function extractCaptureError(stderr, stdout, fallback = 'Capture failed') {
+  const raw = String(stderr || stdout || fallback || 'Capture failed').trim();
+  if (!raw) return 'Capture failed';
+  const lines = raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const meaningful = lines.filter(line => (
+    !/^at\s+/.test(line)
+    && !/^\^+$/.test(line)
+    && !/^Node\.js\s+v\d+/.test(line)
+    && !/^\(node:\d+\)/.test(line)
+    && !/^\(Use `node --trace-warnings/.test(line)
+  ));
+  return meaningful.pop() || lines[0] || String(fallback || 'Capture failed');
+}
+
 export function runCaptureBacktest({
   port = CDP_PORT,
   date = null,
@@ -399,7 +413,7 @@ export function runCaptureBacktest({
       },
       (err, stdout, stderr) => {
         if (err) {
-          const detail = String(stderr || stdout || err.message || 'Capture failed').trim().split('\n').pop();
+          const detail = extractCaptureError(stderr, stdout, err.message);
           reject(new Error(detail || err.message));
           return;
         }
