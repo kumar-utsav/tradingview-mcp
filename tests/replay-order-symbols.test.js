@@ -53,3 +53,38 @@ test('cleanup does not overwrite a feed replaced by another owner', () => {
   f.transport.getAllChartsTradingData = replacement;
   f.window.__tvOrderReplaySymbols.dispose(); assert.equal(f.transport.getAllChartsTradingData, replacement);
 });
+test('auto mode resolves delayed CME_MINI_DL feed panes to their canonical proSymbol', async () => {
+  const report = { hostId: 'model-delayed', symbol: '', data: { activeOrders: [] } };
+  const transport = { getAllChartsTradingData: () => [report] };
+  let refreshes = 0;
+  const broker = {
+    metainfo: () => ({ id: 'REPLAYBROKER' }),
+    currentAccountType: () => 'demo',
+    _host: { ordersFullUpdate: () => { refreshes++; } },
+    _brokerConnection: { _brokerConnection: { currentAccountApi: () => ({ ordersCapability: { _transport: transport } }) } },
+  };
+  const widget = {
+    id: () => '2',
+    model: () => ({
+      id: () => 'model-delayed',
+      mainSeries: () => ({
+        symbol: () => 'CME_MINI_DL:MES1!',
+        proSymbol: () => 'CME_MINI:MES1!',
+        symbolInfo: () => ({ pro_name: 'CME_MINI:MES1!' }),
+      }),
+    }),
+  };
+  const window = {
+    TradingViewApi: {
+      _tradingService: { trading: () => ({ activeBroker: () => broker, getActualSymbol: async sym => ({ symbol: sym }) }) },
+      _chartWidgetCollection: { getAll: () => [widget] },
+    },
+  };
+  const install = vm.runInNewContext(`(${installReplayOrderSymbols.toString()})`, { window });
+  assert.equal(install('owner-auto', { mode: 'auto' }).installed, true);
+  // First synchronous read kicks off async getActualSymbol resolution
+  assert.equal(transport.getAllChartsTradingData()[0].symbol, '');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(transport.getAllChartsTradingData()[0].symbol, 'CME_MINI:MES1!');
+  assert.ok(refreshes >= 2);
+});

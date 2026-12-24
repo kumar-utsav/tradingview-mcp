@@ -19,6 +19,7 @@ export function installReplayOrderSymbols(ownerId, policy) {
   previous?.dispose();
   const resolvedCache = new Map();
   const pendingResolutions = new Set();
+  const seriesSymbol = s => s?.proSymbol?.() || s?.symbolInfo?.()?.pro_name || s?.symbol?.();
   const original = transport.getAllChartsTradingData;
   const descriptor = Object.getOwnPropertyDescriptor(transport, 'getAllChartsTradingData');
   const wrapped = function (...args) {
@@ -29,7 +30,7 @@ export function installReplayOrderSymbols(ownerId, policy) {
       if (report.symbol) return report;
       const chart = widgets.find(w => String(w.model().id()) === String(report.hostId));
       if (!chart) return report;
-      const chartSymbol = chart.model().mainSeries().symbol();
+      const chartSymbol = seriesSymbol(chart.model().mainSeries());
       if (isAuto) {
         const cached = resolvedCache.get(chartSymbol);
         if (cached) return { ...report, symbol: cached };

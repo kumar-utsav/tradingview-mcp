@@ -431,9 +431,11 @@ test('launcher times out without guessing a hidden destination', async () => {
 function multiChartCaptureFixture(options = {}) {
   const listeners = new Map();
   const chart = (id, symbol, left, base) => {
-    const series = { symbol: () => symbol, firstValue: () => 1, priceScale: () => ({ coordinateToPrice: y => base + y }),
+    const proName = options.proNames?.[id];
+    const series = { symbol: () => symbol, ...(options.useProSymbol && proName ? { proSymbol: () => proName } : {}),
+      firstValue: () => 1, priceScale: () => ({ coordinateToPrice: y => base + y }),
       bars: () => ({ valueAt: index => options.bars?.[id]?.[index] ?? null }),
-      symbolInfo: () => ({ minmov: options.minmov ?? 25, pricescale: options.pricescale ?? 100 }) };
+      symbolInfo: () => ({ minmov: options.minmov ?? 25, pricescale: options.pricescale ?? 100, ...(proName ? { pro_name: proName } : {}) }) };
     const pane = { state: () => ({ dataSources: () => [series] }), height: () => 500,
       canvasElement: () => ({ getBoundingClientRect: () => ({ left, right: left + 400, top: 0, bottom: 500, height: 500 }) }) };
     return { id: () => id, model: () => ({ mainSeries: () => series, timeScale: () => ({ width: () => options.timeWidth || 400, coordinateToIndex: x => Math.round(x / 10) }) }), paneWidgets: () => [pane] };
@@ -664,6 +666,85 @@ test('auto mode blocks live orders when liveLocked is true or account changed mi
   await assert.rejects(live.run(request({ brokerId: 'WEBULL', broker: 'Webull', account: 'w-live', accountType: 'live', liveLocked: true }), autoPolicy), /explicitly enabled/);
   await assert.rejects(live.run(request({ brokerId: 'WEBULL', broker: 'Webull', account: 'other-acct', accountType: 'live', liveLocked: false }), autoPolicy), /configured destination/);
   assert.equal(live.calls.length, 0);
+});
+
+test('delayed CME_MINI_DL and BATS feed aliases resolve via proSymbol/pro_name for Sell Limit and Sell Stop on the last candle', async () => {
+  // Capture from a delayed-feed 2m MES pane (high 7670.25, low 7665.25, close 7666.75)
+  const capFixture = multiChartCaptureFixture({
+    proNames: { left: 'NASDAQ:NTSK', right: 'CME_MINI:MES1!' },
+    useProSymbol: true,
+    bars: { right: { 10: [1793635440, 7667.25, 7670.25, 7665.25, 7666.75] } },
+  });
+  const sellLimitReq = capFixture.press(600, 100, 'F18', true, false); // 2 contracts Sell Limit
+  const sellStopReq = capFixture.press(600, 100, 'F16', false, false); // 4 contracts Sell Stop
+  assert.equal(sellLimitReq.chartSymbol, 'CME_MINI:MES1!');
+  assert.equal(sellLimitReq.price, 7670.75);
+  assert.equal(sellStopReq.chartSymbol, 'CME_MINI:MES1!');
+  assert.equal(sellStopReq.price, 7664.75);
+  assert.equal(sellStopReq.stopLoss, 7670.75);
+
+  // Replay Broker only tracks live replay quotes (7666.75) and orders under canonical CME_MINI:MES1!,
+  // while CME_MINI_DL:MES1! would return stale quotes (7683.5) and drop orders.
+  const delayedReplayWidget = {
+    id: () => 'right',
+    model: () => ({
+      id: () => 'right-model',
+      mainSeries: () => ({
+        symbol: () => 'CME_MINI_DL:MES1!',
+        proSymbol: () => 'CME_MINI:MES1!',
+        symbolInfo: () => ({ pro_name: 'CME_MINI:MES1!' }),
+      }),
+    }),
+  };
+  const replay = fixture({
+    ...replayOptions,
+    title: 'Replay Trading',
+    quotes: { bid: 7666.75, ask: 7666.75 },
+    emptyReportSymbol: true,
+    replayHostId: 'right-model',
+    chartWidgets: [delayedReplayWidget],
+  });
+  const origQuotes = replay.broker.quotesSnapshot;
+  replay.broker.quotesSnapshot = async sym => (sym === 'CME_MINI_DL:MES1!' ? { bid: 7683.5, ask: 7683.5 } : origQuotes(sym));
+
+  const autoPolicy = { mode: 'auto', allowLive: true };
+  const autoMeta = { brokerId: 'REPLAYBROKER', broker: 'Replay Trading', account: 'demo-account', accountType: 'demo', replaySession: 'replay-session', replayTime: 1700000000 };
+
+  const limRes = await replay.run({ ...sellLimitReq, ...autoMeta }, autoPolicy);
+  assert.equal(limRes.verified, true);
+  assert.equal(limRes.uncertain, false);
+  assert.equal(limRes.symbol, 'CME_MINI:MES1!');
+  assert.equal(limRes.price, 7670.75);
+
+  const stopRes = await replay.run({ ...sellStopReq, ...autoMeta }, autoPolicy);
+  assert.equal(stopRes.verified, true);
+  assert.equal(stopRes.uncertain, false);
+  assert.equal(stopRes.symbol, 'CME_MINI:MES1!');
+  assert.equal(stopRes.price, 7664.75);
+  assert.equal(stopRes.stopLoss, 7670.75);
+
+  // Equity BATS feed alias on TradeStation resolves via symbolInfo().pro_name without proSymbol()
+  const batsWidget = {
+    id: () => 'left',
+    model: () => ({
+      id: () => 'left-model',
+      mainSeries: () => ({
+        symbol: () => 'BATS:NTSK',
+        symbolInfo: () => ({ pro_name: 'NASDAQ:NTSK' }),
+      }),
+    }),
+  };
+  const ts = fixture({ brokerId: 'TRADESTATION', title: 'TradeStation', account: 'ts-demo', accountType: 'demo', quotes: { bid: 38.78, ask: 38.80 }, chartWidgets: [batsWidget] });
+  const origSymInfo = ts.broker.symbolInfo;
+  ts.broker.symbolInfo = async sym => {
+    if (sym === 'BATS:NTSK') throw new Error('Symbol BATS:NTSK not mapped.');
+    return origSymInfo(sym);
+  };
+  const eqCap = multiChartCaptureFixture({ proNames: { left: 'NASDAQ:NTSK' } }).capture(100, 100);
+  assert.equal(eqCap.chartSymbol, 'NASDAQ:NTSK');
+  const tsRes = await ts.run(request({ chartId: 'left', chartSymbol: eqCap.chartSymbol, side: 'sell', type: 'limit', price: 39.25, brokerId: 'TRADESTATION', broker: 'TradeStation', account: 'ts-demo', accountType: 'demo' }), autoPolicy);
+  assert.equal(tsRes.verified, true);
+  assert.equal(tsRes.symbol, 'NASDAQ:NTSK');
 });
 
 test('buildLaunchAgentPlist produces a valid always-on macOS LaunchAgent', () => {

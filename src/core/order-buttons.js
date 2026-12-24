@@ -39,6 +39,7 @@ export async function runOrder(request, policy, client) {
 export async function orderInPage(request, policy) {
   const started = performance.now();
   const isAuto = policy.mode === 'auto';
+  const seriesSymbol = s => s?.proSymbol?.() || s?.symbolInfo?.()?.pro_name || s?.symbol?.();
   if (!['paper', 'replay', 'dry-run', 'live', 'broker-demo', 'connected', 'auto'].includes(policy.mode)) throw new Error('Unknown execution mode');
   if (request.action !== 'cancel-all' && (!Number.isSafeInteger(request.quantity) || request.quantity < 1 || !Number.isFinite(request.price))) throw new Error('Invalid quantity or price');
   if (request.action !== 'cancel-all' && (!['buy', 'sell'].includes(request.side) || !['limit', 'stop'].includes(request.type))) throw new Error('Unsupported order type');
@@ -98,7 +99,7 @@ export async function orderInPage(request, policy) {
       if (report.symbol) return report;
       const chart = widgets.find(w => String(w.model().id()) === String(report.hostId));
       if (!chart) throw new Error('Replay order report has an unknown chart host; restart the order service');
-      const chartSymbol = chart.model().mainSeries().symbol();
+      const chartSymbol = seriesSymbol(chart.model().mainSeries());
       if (isAuto) {
         const resolved = await trading.getActualSymbol(chartSymbol);
         if (!resolved?.symbol) throw new Error('Replay order report contract could not be resolved');
@@ -158,7 +159,7 @@ export async function orderInPage(request, policy) {
     if (!request.chartId) return trading.linking().value().symbol;
     const chart = window.TradingViewApi._chartWidgetCollection?.getAll?.().find(chart => String(chart.id()) === request.chartId);
     if (!chart) throw new Error('Chart layout changed; restart the order service');
-    return chart.model().mainSeries().symbol();
+    return seriesSymbol(chart.model().mainSeries());
   };
   const chartSymbol = readChartSymbol();
   if (chartSymbol !== request.chartSymbol) throw new Error('Chart changed after the key press');

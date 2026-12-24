@@ -36,6 +36,7 @@ export function installKeys(mode, quantities, ownerId, brokerLabel) {
   };
   const feedback = text => enqueue({ feedback: text });
   feedback(mode === 'auto' ? 'AUTO ORDER SHORTCUTS · active on all charts' : mode === 'replay' ? 'REPLAY TRADING · historical simulated orders enabled' : mode === 'paper' ? 'PAPER TRADING · independent simulated orders enabled' : mode === 'connected' ? `${brokerLabel} · connected-account order shortcuts enabled` : mode === 'live' ? `LIVE ${brokerLabel} · real order submission enabled` : mode === 'broker-demo' ? `${brokerLabel} DEMO · simulated orders enabled` : `${brokerLabel} DRY RUN · nothing will be submitted`);
+  const seriesSymbol = s => s?.proSymbol?.() || s?.symbolInfo?.()?.pro_name || s?.symbol?.();
   const capture = (requirePrice = true, side, type) => {
     if (!document.hasFocus() || document.visibilityState !== 'visible') throw new Error('Focus the connected TradingView tab');
     const trading = window.TradingViewApi?._tradingService?.trading();
@@ -55,7 +56,7 @@ export function installKeys(mode, quantities, ownerId, brokerLabel) {
       if (hits.length !== 1) throw new Error('Move the cursor over one price chart');
       const { chart, series, pane, rect } = hits[0];
       chartId = typeof chart.id === 'function' ? String(chart.id()) : null;
-      chartSymbol = series.symbol();
+      chartSymbol = seriesSymbol(series);
       // Each chart has its own price scale, independent of the last clicked chart.
       price = series.priceScale().coordinateToPrice((pointer.y - rect.top) * pane.height() / rect.height, series.firstValue());
       if (!Number.isFinite(price)) throw new Error('Chart price scale is not ready');
@@ -146,8 +147,9 @@ export async function sessionSnapshot(client = null) {
     window.__tvOrderReplayController = replayApi;
     const replayTime = replayApi?.currentDate?.() ?? replayApi?.replayCurrentDate?.();
     const widgets = window.TradingViewApi._chartWidgetCollection?.getAll?.() || [];
+    const seriesSymbol = s => s?.proSymbol?.() || s?.symbolInfo?.()?.pro_name || s?.symbol?.();
     const charts = await Promise.all(widgets.map(async chart => {
-      const chartSymbol = chart.model().mainSeries().symbol();
+      const chartSymbol = seriesSymbol(chart.model().mainSeries());
       return { id: String(chart.id()), chartSymbol, symbol: (await trading.getActualSymbol(chartSymbol)).symbol };
     }));
     return { charts, broker: broker.metainfo().title, brokerId: broker.metainfo().id,
