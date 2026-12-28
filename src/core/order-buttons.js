@@ -84,10 +84,11 @@ export async function orderInPage(request, policy) {
     if (policy.mode === 'live' && (policy.allowLive !== true || current.accountType !== 'live' || !((current.title === 'Webull' && current.id === 'WEBULL') || (current.title === 'TradeStation' && current.id === 'TRADESTATION')))) throw new Error('Live submission has not been explicitly enabled for this broker and live account');
   };
   assertDestination();
-  // Replay's facade and provider caches lag while paused. Read its native
-  // replay transport capability so acknowledgement never needs a bar advance.
-  const readOrders = replayDestination ? async () => {
-    const native = broker._brokerConnection._brokerConnection.currentAccountApi().ordersCapability;
+  // Replay's facade can lag while paused. Read positions and orders from the
+  // same native transport, including the same chart-host symbol repair.
+  const readReplay = async capability => {
+    const native = broker._brokerConnection._brokerConnection.currentAccountApi()[capability];
+    if (!native?.get) throw new Error('Replay ' + capability + ' unavailable');
     const transport = native._transport;
     const reports = transport?.getAllChartsTradingData?.();
     if (!reports?.some(report => !report.symbol)) return native.get();
@@ -118,7 +119,8 @@ export async function orderInPage(request, policy) {
     const reader = Object.create(native);
     Object.defineProperty(reader, '_transport', { value: readTransport });
     return reader.get();
-  } : () => broker.orders();
+  };
+  const readOrders = replayDestination ? () => readReplay('ordersCapability') : () => broker.orders();
   if (request.action === 'cancel-all') {
     const common = { action: 'cancel-all', mode: policy.mode, broker: original.title };
     const pending = order => [3, 4, 6].includes(order.status);
@@ -176,9 +178,9 @@ export async function orderInPage(request, policy) {
   const tick = info.minTick;
   if (!Number.isFinite(tick) || tick <= 0 || info.variableMinTick) throw new Error('Unsupported or missing tick size');
   const price = Number((Math.round(request.price / tick) * tick).toFixed(10));
-  const candleBracket = request.priceSource === 'candle' && request.type === 'stop';
+  const candleStop = request.priceSource === 'candle' && request.type === 'stop';
   let stopLoss;
-  if (candleBracket) {
+  if (candleStop) {
     const candle = request.candle;
     if (!candle || ![candle.time, candle.high, candle.low, candle.tickSize, request.stopLoss].every(Number.isFinite) || candle.high < candle.low || Math.abs(candle.tickSize - tick) > tick * 1e-8) throw new Error('Valid candle and matching tick size required for the protective stop');
     const high = Number(((Math.ceil(candle.high / tick - 1e-8) + 2) * tick).toFixed(8));
@@ -186,8 +188,6 @@ export async function orderInPage(request, policy) {
     stopLoss = request.side === 'buy' ? low : high;
     const expectedEntry = request.side === 'buy' ? high : low;
     if (Math.abs(request.price - expectedEntry) > tick * 1e-6 || Math.abs(request.stopLoss - stopLoss) > tick * 1e-6 || (request.side === 'buy' ? stopLoss >= price : stopLoss <= price)) throw new Error('Candle entry or protective stop does not match the two-tick buffer');
-    const flags = broker.metainfo().configFlags;
-    if (flags?.supportOrderBrackets !== true || flags?.supportStopLoss !== true) throw new Error('Connected broker does not support native stop-loss order brackets');
   } else if (request.stopLoss !== undefined) throw new Error('Stop-loss brackets apply only to candle-based stop entries');
   const quantityInfo = info.qty;
   if (!quantityInfo || !Number.isFinite(quantityInfo.min) || !Number.isFinite(quantityInfo.max) || !Number.isFinite(quantityInfo.step) || quantityInfo.step <= 0 || request.quantity < quantityInfo.min || request.quantity > quantityInfo.max || Math.abs((request.quantity - quantityInfo.min) / quantityInfo.step - Math.round((request.quantity - quantityInfo.min) / quantityInfo.step)) > 1e-8) throw new Error('Quantity is outside broker instrument limits');
@@ -196,18 +196,42 @@ export async function orderInPage(request, policy) {
   const pending = request.type === 'limit' ? (request.side === 'buy' ? price < ask : price > bid) : (request.side === 'buy' ? price > ask : price < bid);
   if (!pending) throw new Error('Price would be marketable or already triggered; choose a pending price');
   const order = { symbol, side: request.side === 'buy' ? 1 : -1, type: request.type === 'limit' ? 1 : 3, qty: request.quantity, duration: { type: 'DAY' }, currentQuotes: { bid, ask }, [request.type === 'limit' ? 'limitPrice' : 'stopPrice']: price };
+  // Decide from filled positions on this account and resolved contract, never
+  // from pending orders, a previous key press or the cursor menu snapshot.
+  const isAdding = async () => {
+    const positions = replayDestination ? await readReplay('positionsCapability') : await broker.positions?.();
+    if (!Array.isArray(positions)) throw new Error('Broker positions unavailable');
+    let side = 0;
+    for (const position of positions) {
+      if (position?.qty === 0) continue;
+      if (!position?.symbol) throw new Error('Broker position symbol unavailable');
+      if (position.symbol !== symbol) continue;
+      if (!Number.isFinite(position.qty) || position.qty < 0 || ![1, -1].includes(position.side) || (side && side !== position.side)) {
+        throw new Error('Cannot determine position direction for ' + symbol);
+      }
+      side = position.side;
+    }
+    return side === order.side;
+  };
+  const scaleIn = candleStop && await isAdding();
+  const candleBracket = candleStop && !scaleIn;
   // The broker owns the attached protection. Never submit a separate unlinked
   // stop or modify an earlier entry/position to implement this bracket.
-  if (candleBracket) order.stopLoss = stopLoss;
+  if (candleBracket) {
+    const flags = broker.metainfo().configFlags;
+    if (flags?.supportOrderBrackets !== true || flags?.supportStopLoss !== true) throw new Error('Connected broker does not support native stop-loss order brackets');
+    order.stopLoss = stopLoss;
+  }
   const prepared = await broker.createInitialPreOrder(order);
   if (prepared.symbol !== symbol || prepared.qty !== request.quantity || prepared.type !== (request.type === 'limit' ? 1 : 3) || prepared.side !== (request.side === 'buy' ? 1 : -1) || prepared[request.type === 'limit' ? 'limitPrice' : 'stopPrice'] !== price || prepared.parentId != null || prepared.id != null || prepared.isClose || (candleBracket ? prepared.stopLoss !== stopLoss : prepared.stopLoss != null) || prepared.takeProfit != null || prepared.exitLevels?.length) throw new Error('Broker defaults changed the requested order or protective stop');
   assertDestination();
   if (readChartSymbol() !== request.chartSymbol) throw new Error('Chart changed after the key press');
   if (Date.now() - request.capturedAt > 5000) throw new Error('Order preparation took too long; nothing submitted');
-  const common = { mode: policy.mode, broker: original.title, symbol, side: request.side, type: request.type, quantity: request.quantity, price, ...(candleBracket ? { stopLoss } : {}) };
+  const common = { mode: policy.mode, broker: original.title, symbol, side: request.side, type: request.type, quantity: request.quantity, price, ...(candleBracket ? { stopLoss } : {}), ...(scaleIn ? { scaleIn } : {}) };
   if (policy.mode === 'dry-run') return { ...common, submitted: false, verified: true, totalMs: performance.now() - started };
   const beforeOrders = await readOrders();
   const beforeIds = new Set(beforeOrders.map(item => String(item.id)));
+  if (candleStop && (await isAdding()) !== scaleIn) throw new Error('Position changed during order preparation; nothing submitted');
   assertDestination();
   if (readChartSymbol() !== request.chartSymbol) throw new Error('Chart changed after the key press');
   if (Date.now() - request.capturedAt > 5000) throw new Error('Order preparation took too long; nothing submitted');
@@ -279,7 +303,13 @@ export async function orderInPage(request, policy) {
       if (actual.status === 5) return { ...common, id: String(actual.id), submitted: false, rejected: true, verified: true, uncertain: false, status: actual.status,
         error: actual.message || actual.errorMessage || 'Broker rejected the order', totalMs: performance.now() - started };
       const accepted = actual.status === 6 || actual.status === 2;
-      const protectionVerified = !candleBracket || actual.stopLoss === stopLoss || items.some(child => String(child.parentId) === String(actual.id) && child.symbol === symbol && child.side === -order.side && child.qty === request.quantity && child.type === 3 && child.stopPrice === stopLoss && [3, 6, 2].includes(child.status));
+      const isLinkedStop = child => String(child.parentId) === String(actual.id) && child.symbol === symbol &&
+        child.side === -order.side && child.type === 3 && [3, 6, 2].includes(child.status);
+      if (accepted && verified && scaleIn && (actual.stopLoss != null || items.some(child => isLinkedStop(child) && !beforeIds.has(String(child.id))))) {
+        return { ...common, id: String(actual.id), submitted: true, verified: false, uncertain: true, error: 'Unexpected stop-loss on add; inspect broker orders before retrying' };
+      }
+      const protectionVerified = !candleBracket || actual.stopLoss === stopLoss ||
+        items.some(child => isLinkedStop(child) && child.qty === request.quantity && child.stopPrice === stopLoss);
       if (accepted && verified && !protectionVerified) {
         entryWithoutProtection = String(actual.id);
         await new Promise(resolve => setTimeout(resolve, 30));

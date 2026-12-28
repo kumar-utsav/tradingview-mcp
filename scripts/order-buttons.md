@@ -79,11 +79,20 @@ to TradingView unless its profile is configured that way.
   the two-tick buffer. Explicit CLI `--price` continues to use the supplied price.
 - Buy Limit/Sell Stop must be below the market; Sell Limit/Buy Stop above it.
   Marketable/already-triggered prices are rejected. Pending orders can fill later.
-- Candle-based Buy Stop and Sell Stop entries include a native stop-loss bracket:
-  Buy Stop enters at high + 2 ticks with SL at low − 2 ticks; Sell Stop enters at
-  low − 2 ticks with SL at high + 2 ticks. Candle-based limits and all empty-space
-  orders remain standalone entries. No take-profit is added.
-- The connected broker must advertise native order-bracket and stop-loss support.
+- Candle-based Buy Stop and Sell Stop entries normally include a native stop-loss
+  bracket. Buy Stop enters at high + 2 ticks with SL at low − 2 ticks. Sell Stop
+  enters at low − 2 ticks with SL at high + 2 ticks.
+- **Adding to a position places no new stop-loss.** This applies to a Buy Stop
+  while long or a Sell Stop while short on the same account and resolved contract.
+  The shortcut leaves existing stops and their quantities alone. Check the
+  quantity covered after adding. A pending add stays standalone even if you
+  close the position before it fills.
+- The shortcut checks filled positions at submission. Pending entries alone
+  do not count. Flat and opposite-side orders keep the usual bracket. If the
+  position cannot be determined or the bracket decision changes during
+  preparation, the shortcut rejects the request. Limits and empty-space orders
+  remain standalone. No take-profit is added.
+- For bracketed orders the broker must advertise native order-bracket and stop-loss support.
   The shortcut verifies the requested SL survives preparation and is attached in
   the order read-back (or as a linked protective stop). If an entry is acknowledged
   but its protection cannot be verified, the queue blocks for manual inspection;
@@ -122,6 +131,16 @@ node scripts/order-buttons.mjs uninstall-daemon
 In `--auto` mode:
 - **Stream Deck shortcuts (`F13`/`F16`/`F17`/`F18`/`F19`) work unchanged** on every open TradingView chart tab.
 - **No-Stream-Deck on-chart HUD**: a compact draggable status pill shows the active broker/account (`REPLAY`, `PAPER`, or `LIVE` with a one-click **Locked/Armed** toggle) and a one-click **`Cancel All`** button.
+- The pill docks beside the date ranges on the bottom chart bar and follows it
+  when you resize the lower panel. If the space beside the dates is too narrow,
+  it moves above the controls and returns when there is room again.
+  Drag the label away to float it, or drop it
+  back on the bar to dock again. The choice persists across restarts.
+- TradingView’s visible **Favorite Drawing Tools** dock beside the pill. On
+  smaller windows they move above the playback controls and wrap into rows.
+  Drag the dotted handle away to float the favorites independently, or drop
+  it onto the bottom chart bar to pin them again. The helper remembers this
+  choice and leaves the selected drawing’s editing toolbar alone.
 - **Replay 6:30 AM Pacific switcher (`⇧⌥D`)**: when in Replay mode, the HUD pill adds compact `‹` / date / `›` controls to jump directly to any date right before **6:30 AM Pacific** (next bar step reveals the 6:30 AM candle, skipping weekends on `‹`/`›` and requiring a second click if the current replay session has trades). Press `⇧⌥D` from any chart to open the date picker.
 - **Cursor order menu (`⇧⌥+Click`)**: Shift+Option+Click on any candle or empty price level to open a quick order menu right at the cursor with live entry and stop-loss previews for `Buy Stop`, `Buy Limit`, `Sell Limit`, and `Sell Stop`.
 - Pass `--no-hud` to disable the on-chart HUD or `--lock-live` to start with live accounts locked until unlocked in the pill.

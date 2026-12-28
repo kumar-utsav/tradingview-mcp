@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { installOrderHud } from '../src/core/order-hud.js';
 
-function createHudHarness({ modern = true, isReplayStarted = true, isAutoplayStarted = false, hasExecutions = false, initialSec = 1788787799, onSelectDate } = {}) {
+function createHudHarness({ modern = true, isReplayStarted = true, isAutoplayStarted = false, hasExecutions = false, initialSec = 1788787799, onSelectDate, layout } = {}) {
   const elementsById = new Map();
   const docListeners = new Map();
   const winListeners = new Map();
@@ -116,6 +116,8 @@ function createHudHarness({ modern = true, isReplayStarted = true, isAutoplaySta
   const document = {
     head,
     body,
+    querySelector: selector => selector === '.chart-toolbar.chart-controls-bar' ? layout?.bar : layout?.controls?.[selector],
+    querySelectorAll: selector => selector === '.tv-floating-toolbar' ? layout?.tools || [] : layout?.axes || [],
     activeElement: null,
     createElement: tag => makeEl(tag),
     getElementById: id => elementsById.get(id) || null,
@@ -130,6 +132,13 @@ function createHudHarness({ modern = true, isReplayStarted = true, isAutoplaySta
   };
 
   const windowObj = {
+    requestAnimationFrame: fn => fn(),
+    getComputedStyle: el => ({ visibility: el.hidden ? 'hidden' : 'visible' }),
+    ResizeObserver: layout && class {
+      constructor(fn) { layout.resize = fn; }
+      observe(el) { layout.observed.add(el); }
+      disconnect() { layout.observed.clear(); }
+    },
     innerWidth: 1440,
     innerHeight: 900,
     addEventListener(type, fn) {
@@ -160,7 +169,10 @@ function createHudHarness({ modern = true, isReplayStarted = true, isAutoplaySta
   const context = vm.createContext({
     window: windowObj,
     document,
-    localStorage: { getItem: () => null, setItem() {} },
+    localStorage: {
+      getItem: key => layout?.[key.includes('favorites') ? 'favoritesMode' : 'saved'] || null,
+      setItem(key, value) { if (layout) layout[key.includes('favorites') ? 'favoritesMode' : 'saved'] = value; },
+    },
     crypto: { randomUUID: () => 'uuid-1' },
     Intl,
     Date,
@@ -171,13 +183,37 @@ function createHudHarness({ modern = true, isReplayStarted = true, isAutoplaySta
     Promise,
     setTimeout: fn => { fn(); return 1; },
     clearTimeout() {},
-    setInterval: () => 1,
+    setInterval: fn => { if (layout) layout.refresh = fn; return 1; },
     clearInterval() {},
   });
 
   vm.runInContext(`(${installOrderHud.toString()})('test-owner', [4, 3, 2, 1], {})`, context);
-  return { hud: windowObj.__tvOrderHud, windowObj, winListeners, state, elementsById, dispose: () => windowObj.__tvOrderHud?.dispose() };
+  return { hud: windowObj.__tvOrderHud, windowObj, winListeners, docListeners, state, elementsById, dispose: () => windowObj.__tvOrderHud?.dispose() };
 }
+
+test('cursor menu distinguishes initial stops from adds and standalone prices', () => {
+  const { windowObj, docListeners, elementsById, dispose } = createHudHarness();
+  try {
+    for (const candle of [true, false]) {
+      windowObj.__tvOrderButtons = {
+        capture: (_, side, type) => ({
+          chartSymbol: 'CME_MINI:MES1!', price: 7600, priceSource: candle ? 'candle' : 'crosshair',
+          stopLoss: candle && type === 'stop' ? (side === 'buy' ? 7590 : 7610) : undefined,
+        }),
+      };
+      for (const fn of docListeners.get('pointerdown')) fn({
+        isTrusted: true, button: 0, altKey: true, shiftKey: true, clientX: 200, clientY: 100,
+        preventDefault() {}, stopImmediatePropagation() {},
+      });
+      const [, stops] = elementsById.get('tv-order-hud-menu').children;
+      assert.equal(stops.children[0].textContent, candle ? 'Stop · No new SL when adding' : 'Stop');
+      const previews = stops.children.slice(1).map(row => row.children[0].children[1].textContent);
+      assert.deepEqual(previews, candle ? ['7600 · Initial SL 7590', '7600 · Initial SL 7610'] : ['7600', '7600']);
+    }
+  } finally {
+    dispose();
+  }
+});
 
 test('HUD Pacific wall time resolves 6:30 AM across PDT and PST and rejects invalid dates', () => {
   const { hud, dispose } = createHudHarness();
@@ -320,6 +356,176 @@ test('HUD prev/next month buttons jump replay to 6:30 AM PT one month back or fo
   } finally {
     dispose();
   }
+});
+
+test('HUD follows the dates and lower panel, survives bar replacement and remembers undocking', () => {
+  const layout = { observed: new Set(), saved: '{"left":417,"top":1329}', top: 800, dateRight: 398 };
+  const makeBar = () => ({
+    parentElement: {},
+    getBoundingClientRect: () => ({ left: 56, right: 1390, width: 1334, top: layout.top, bottom: layout.top + 40, height: 40 }),
+    querySelector: selector => selector === '[data-name="go-to-date"]' ? dateControl : null,
+  });
+  const dateControl = { parentElement: {}, getBoundingClientRect: () => ({ right: layout.dateRight, width: 38 }) };
+  layout.bar = makeBar();
+  const h = createHudHarness({ layout });
+  const root = h.elementsById.get('tv-order-hud-root');
+  const pill = h.elementsById.get('tv-order-hud-pill');
+  pill.getBoundingClientRect = root.getBoundingClientRect = () => {
+    const left = parseFloat(root.style.left), top = parseFloat(root.style.top);
+    return { left, top, width: 460, height: 32, right: left + 460, bottom: top + 32 };
+  };
+  const move = (x, y) => {
+    const { left, top } = pill.getBoundingClientRect();
+    pill.dispatch('mousedown', { button: 0, clientX: left, clientY: top });
+    for (const fn of h.winListeners.get('mousemove')) fn({ clientX: x, clientY: y });
+    for (const fn of h.winListeners.get('mouseup')) fn();
+  };
+  try {
+    assert.equal(root.style.top, '804px');
+    assert.equal(root.style.left, '417px');
+    assert.ok(layout.observed.has(layout.bar.parentElement));
+    layout.top = 500;
+    layout.dateRight = 230;
+    layout.resize();
+    assert.equal(root.style.top, '504px');
+    assert.equal(root.style.left, '249px');
+    layout.bar = makeBar();
+    layout.top = 600;
+    layout.refresh();
+    assert.ok(layout.observed.has(layout.bar));
+    assert.equal(root.style.top, '604px');
+    move(300, 100);
+    assert.equal(JSON.parse(layout.saved).docked, false);
+    layout.refresh();
+    assert.equal(root.style.top, '100px');
+    move(500, 605);
+    assert.equal(JSON.parse(layout.saved).docked, true);
+    assert.equal(root.style.left, '249px');
+    assert.equal(root.style.top, '604px');
+  } finally {
+    h.dispose();
+  }
+  assert.equal(layout.observed.size, 0);
+});
+
+test('docked HUD clears time, playback and drawing controls and returns beside the visible dates', () => {
+  const rect = (left, top, width, height) => ({ getBoundingClientRect: () => ({ left, top, width, height, right: left + width, bottom: top + height }) });
+  const dates = rect(360, 800, 38, 38);
+  const controls = {
+    '[data-name="go-to-date"]': dates,
+    '[data-name="date-ranges-menu"]': rect(64, 800, 111, 38),
+    '[data-name="replay-bottom-toolbar"]': rect(56, 751, 919, 49),
+    '[data-name="time-zone-menu"]': rect(764, 800, 211, 38),
+  };
+  const layout = { observed: new Set(), controls, bar: { ...rect(56, 800, 919, 39), querySelector: key => controls[key] } };
+  const h = createHudHarness({ layout });
+  try {
+    const root = h.elementsById.get('tv-order-hud-root');
+    const pill = h.elementsById.get('tv-order-hud-pill');
+    pill.getBoundingClientRect = rect(0, 0, 460, 32).getBoundingClientRect;
+    h.windowObj.innerWidth = 1024;
+    layout.resize();
+    assert.equal(root.style.top, '713px');
+    assert.equal(root.style.left, '286px');
+    dates.hidden = true;
+    layout.resize();
+    assert.equal(root.style.left, '194px');
+    assert.equal(root.style.top, '804px');
+    layout.tools = [rect(500, 800, 230, 38)];
+    layout.refresh();
+    assert.equal(root.style.top, '713px');
+    layout.tools = [];
+    dates.hidden = false;
+    h.windowObj.innerWidth = 2560;
+    layout.bar.getBoundingClientRect = rect(56, 800, 2455, 39).getBoundingClientRect;
+    controls['[data-name="time-zone-menu"]'] = rect(2300, 800, 211, 38);
+    layout.resize();
+    assert.equal(root.style.left, '417px');
+    assert.equal(root.style.top, '804px');
+  } finally {
+    h.dispose();
+  }
+});
+
+test('drawing favorites share the dock, stack at narrow widths and restore native dragging', () => {
+  const layout = { observed: new Set(), top: 800, width: 1815 };
+  const box = (left, top, width, height) => ({ left, top, width, height, right: left + width, bottom: top + height });
+  const props = new Map();
+  const grip = { closest: selector => selector === '.tv-floating-toolbar__drag' ? grip : null };
+  const tools = {
+    style: { setProperty: (k, v) => props.set(k, v), removeProperty: k => props.delete(k) },
+    setAttribute: key => props.set(key, true), removeAttribute: key => props.delete(key), hasAttribute: key => props.has(key),
+    contains: el => el === grip,
+    getBoundingClientRect() {
+      const max = parseFloat(props.get('--tv-fav-width')) || 746;
+      return box(parseFloat(props.get('--tv-fav-left')) || 200, parseFloat(props.get('--tv-fav-top')) || 300,
+        Math.min(746, max), max < 746 ? 76 : 38);
+    },
+  };
+  layout.tools = [tools];
+  layout.controls = {
+    '.tv-favorited-drawings-toolbar__widget': { closest: () => tools },
+    '[data-name="replay-bottom-toolbar"]': { getBoundingClientRect: () => box(56, layout.top - 49, layout.width, 49) },
+    '[data-name="go-to-date"]': { getBoundingClientRect: () => box(360, layout.top, 38, 38) },
+    '[data-name="time-zone-menu"]': { getBoundingClientRect: () => box(56 + layout.width - 210, layout.top, 210, 38) },
+  };
+  layout.bar = {
+    getBoundingClientRect: () => box(56, layout.top, layout.width, 40),
+    querySelector: key => layout.controls[key],
+  };
+  const h = createHudHarness({ layout });
+  const root = h.elementsById.get('tv-order-hud-root');
+  h.elementsById.get('tv-order-hud-pill').getBoundingClientRect = () => box(417, 804, 460, 32);
+  const fire = (type, y) => {
+    for (const fn of h.winListeners.get(type)) fn({ target: grip, pointerId: 1, preventDefault() {}, stopImmediatePropagation() {}, button: 0, clientX: 900, clientY: y });
+  };
+  try {
+    h.windowObj.innerWidth = 1920;
+    layout.resize();
+    assert.ok(layout.observed.has(tools));
+    assert.deepEqual(tools.getBoundingClientRect(), box(893, 801, 746, 38));
+    layout.top = 650;
+    layout.width = 1261;
+    layout.resize();
+    assert.equal(root.style.top, '654px');
+    assert.equal(tools.getBoundingClientRect().bottom, 595);
+    layout.axes = [{ getBoundingClientRect: () => box(56, 567, 1100, 34) }];
+    layout.resize();
+    assert.equal(tools.getBoundingClientRect().bottom, 561);
+    layout.axes = [];
+    layout.width = 663;
+    h.windowObj.innerWidth = 768;
+    layout.resize();
+    assert.equal(root.style.top, '563px');
+    assert.deepEqual(tools.getBoundingClientRect(), box(64, 481, 647, 76));
+    layout.width = 1815;
+    h.windowObj.innerWidth = 1920;
+    layout.resize();
+    assert.deepEqual(tools.getBoundingClientRect(), box(893, 651, 746, 38));
+    fire('pointerdown', 660);
+    fire('pointermove', 300);
+    assert.equal(tools.style.top, '291px');
+    fire('pointerup', 300);
+    layout.refresh();
+    assert.equal(layout.favoritesMode, 'floating');
+    assert.equal(props.size, 0);
+    assert.equal(root.className, 'docked');
+    fire('pointerdown', 300);
+    fire('pointermove', 660);
+    fire('pointerup', 660);
+    assert.equal(layout.favoritesMode, 'docked');
+    assert.equal(tools.getBoundingClientRect().top, 651);
+    delete layout.controls['.tv-favorited-drawings-toolbar__widget'];
+    layout.refresh();
+    assert.equal(props.size, 0);
+    layout.controls['.tv-favorited-drawings-toolbar__widget'] = { closest: () => tools };
+    layout.refresh();
+    assert.equal(tools.getBoundingClientRect().top, 651);
+  } finally {
+    h.dispose();
+  }
+  assert.equal(props.size, 0);
+  assert.equal(layout.observed.size, 0);
 });
 
 test('HUD clamps its position back into the viewport on window resize', () => {

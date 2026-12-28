@@ -16,6 +16,9 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   document.getElementById('tv-order-hud-style')?.remove();
 
   const STORAGE_POS = 'tv-order-hud-pos-v1';
+  const STORAGE_FAVORITES = 'tv-order-hud-favorites-v1';
+  let favoritesDocked = true;
+  try { favoritesDocked = localStorage.getItem(STORAGE_FAVORITES) !== 'floating'; } catch { /* use default */ }
   const sortedQtys = [...quantities].sort((a, b) => a - b);
   let liveLocked = options.lockLive === true;
   let toastTimer = null;
@@ -101,18 +104,19 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   style.textContent = `
     #tv-order-hud-root {
       position: fixed; z-index: 999990; left: 68px; bottom: 52px;
+      width: max-content; max-width: calc(100vw - 16px);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       font-size: 12px; color: #d1d4dc; user-select: none;
     }
     #tv-order-hud-pill {
-      display: flex; align-items: center; gap: 6px; padding: 5px 9px;
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 5px 9px;
       background: rgba(19, 23, 34, 0.92); border: 1px solid rgba(120, 123, 134, 0.35);
       border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.45);
       backdrop-filter: blur(8px); cursor: grab;
     }
     #tv-order-hud-pill:active { cursor: grabbing; }
     .tv-hud-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-    .tv-hud-label { font-weight: 600; letter-spacing: 0.2px; white-space: nowrap; }
+    .tv-hud-label { font-weight: 600; letter-spacing: 0.2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .tv-hud-btn {
       background: rgba(42, 46, 57, 0.95); color: #d1d4dc; border: 1px solid rgba(120,123,134,0.3);
       border-radius: 5px; padding: 2px 7px; font-size: 11px; font-weight: 600; cursor: pointer;
@@ -125,7 +129,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     .tv-hud-btn.capture:hover { background: #089981; color: #fff; }
     .tv-hud-btn:disabled { opacity: 0.5; cursor: wait; }
     .tv-hud-sep { width: 1px; height: 14px; background: rgba(120,123,134,0.35); margin: 0 1px; }
-    #tv-order-hud-replay-group { display: none; align-items: center; gap: 3px; }
+    #tv-order-hud-replay-group { display: none; flex-wrap: wrap; align-items: center; gap: 3px; }
     .tv-hud-step-btn { padding: 2px 6px; font-size: 12px; line-height: 1.1; }
     .tv-hud-date-btn { font-variant-numeric: tabular-nums; white-space: nowrap; }
     #tv-order-hud-replay-pop {
@@ -179,6 +183,20 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     }
     #tv-order-hud-toast.ok { border-color: rgba(8, 153, 129, 0.7); }
     #tv-order-hud-toast.err { border-color: rgba(242, 54, 69, 0.8); color: #ff8a93; }
+    #tv-order-hud-root.docked #tv-order-hud-toast {
+      position: absolute; bottom: calc(100% + 6px); left: 0; width: max-content;
+    }
+    .tv-floating-toolbar[data-tv-hud-favorites] {
+      width: max-content !important; max-width: var(--tv-fav-width) !important; height: auto !important;
+      left: var(--tv-fav-left) !important; top: var(--tv-fav-top) !important;
+    }
+    .tv-floating-toolbar[data-tv-hud-favorites] > .tv-floating-toolbar__widget-wrapper { height: auto; }
+    .tv-floating-toolbar[data-tv-hud-favorites] .tv-floating-toolbar__content {
+      flex: 0 1 auto; min-width: 0; height: auto; flex-wrap: wrap;
+    }
+    .tv-floating-toolbar[data-tv-hud-favorites="compact"] .tv-favorited-drawings-toolbar__widget {
+      min-width: 28px !important; width: 28px !important;
+    }
     #tv-order-hud-menu {
       position: fixed; z-index: 999999; min-width: 280px; padding: 9px 10px;
       background: rgba(19, 23, 34, 0.97); border: 1px solid rgba(120, 123, 134, 0.45);
@@ -217,8 +235,11 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
 
   const root = document.createElement('div');
   root.id = 'tv-order-hud-root';
+  // Old saved coordinates serve as a fallback until the chart bar mounts.
+  let docked = true;
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_POS) || 'null');
+    docked = saved?.docked !== false;
     if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) {
       root.style.left = Math.max(8, Math.min(window.innerWidth - 160, saved.left)) + 'px';
       root.style.top = Math.max(8, Math.min(window.innerHeight - 48, saved.top)) + 'px';
@@ -228,7 +249,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
 
   const pill = document.createElement('div');
   pill.id = 'tv-order-hud-pill';
-  pill.title = 'Drag to move · ⇧⌥+Click for orders · ⇧⌥D for Replay 6:30 AM PT';
+  pill.title = 'Drag to move · Drop on the bottom chart bar to dock · ⇧⌥+Click for orders · ⇧⌥D for Replay 6:30 AM PT';
   const dot = document.createElement('span');
   dot.className = 'tv-hud-dot';
   const label = document.createElement('span');
@@ -313,7 +334,116 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
   const toastEl = document.createElement('div');
   toastEl.id = 'tv-order-hud-toast';
 
+  let drag = null;
+  const chartBar = () => document.querySelector?.('.chart-toolbar.chart-controls-bar');
+  // TradingView keeps both versions of the date control in the DOM. Hidden
+  // controls still have a nonzero bounding box.
+  const visibleRect = el => {
+    if (!el || window.getComputedStyle?.(el).visibility === 'hidden') return null;
+    const rect = el.getBoundingClientRect();
+    return rect.width ? rect : null;
+  };
+  let bar, dateControl, favorites, favoritesDrag;
+  // Keep TradingView's own coordinates intact. Removing these overrides gives
+  // control back to its native drag handler, including on service shutdown.
+  const releaseFavorites = () => {
+    if (!favorites?.hasAttribute('data-tv-hud-favorites')) return;
+    favorites.removeAttribute('data-tv-hud-favorites');
+    for (const key of ['--tv-fav-left', '--tv-fav-top', '--tv-fav-width']) favorites.style.removeProperty(key);
+  };
+  const px = value => Math.round(value) + 'px';
+  const positionOnBar = () => {
+    const bounds = visibleRect(bar);
+    if (!bounds?.height) {
+      releaseFavorites();
+      return false;
+    }
+    const dates = visibleRect(dateControl) || visibleRect(bar.querySelector('[data-name="date-ranges-menu"]'));
+    const clock = visibleRect(bar.querySelector('[data-name="time-zone-menu"]'));
+    const replay = visibleRect(document.querySelector('[data-name="replay-bottom-toolbar"]'));
+    const right = Math.min(window.innerWidth, bounds.right, clock?.left ?? bounds.right) - 8;
+    let cursor = dates ? dates.right + 19 : bounds.left + 361;
+    let above = Math.min(bounds.top, replay?.top ?? bounds.top);
+    // The time scale is directly above playback and must stay readable.
+    for (const axis of document.querySelectorAll?.('.chart-markup-table.time-axis') || []) {
+      const rect = visibleRect(axis);
+      if (rect && Math.abs(rect.bottom - above) <= 4) above = rect.top;
+    }
+    let below = bounds.bottom;
+    const obstacles = Array.from(document.querySelectorAll?.('.tv-floating-toolbar') || [])
+      .filter(el => el !== favorites || !favoritesDocked).map(visibleRect).filter(Boolean);
+    if (!docked) obstacles.push(pill.getBoundingClientRect());
+
+    // Allocate the space between the dates and clock first. Stack overflow
+    // rows away from the playback controls, in the same order as the bar.
+    const place = ({ width, height }) => {
+      let left = cursor;
+      let top = bounds.top + (bounds.height - height) / 2;
+      for (const box of obstacles) {
+        if (box.top < top + height && box.bottom > top && box.left < left + width && box.right > left) {
+          left = box.right + 8;
+        }
+      }
+      if (left + width <= right && height <= bounds.height) {
+        cursor = left + width + 16;
+      } else {
+        left = bounds.left + (bounds.width - width) / 2;
+        if (above - height - 6 >= 8) {
+          above -= height + 6;
+          top = above;
+        } else {
+          below += 6;
+          top = below;
+          below += height;
+        }
+      }
+      return {
+        left: px(Math.max(8, Math.min(window.innerWidth - width - 8, left))),
+        top: px(Math.max(8, Math.min(window.innerHeight - height - 8, top))),
+      };
+    };
+    const pinPill = docked && !drag;
+    if (pinPill) {
+      Object.assign(root.style, place(pill.getBoundingClientRect()), { bottom: 'auto' });
+      root.className = 'docked';
+    }
+    if (favorites && favoritesDocked && !favoritesDrag && visibleRect(favorites)) {
+      const count = favorites.querySelectorAll?.('.tv-favorited-drawings-toolbar__widget').length || 0;
+      const space = right - cursor - 24; // native grip
+      const compact = count * 38 > space && count * 28 <= space;
+      favorites.setAttribute('data-tv-hud-favorites', compact ? 'compact' : '');
+      favorites.style.setProperty('--tv-fav-width', px(Math.max(64, Math.min(bounds.width, window.innerWidth) - 16)));
+      const pos = place(favorites.getBoundingClientRect());
+      favorites.style.setProperty('--tv-fav-left', pos.left);
+      favorites.style.setProperty('--tv-fav-top', pos.top);
+    }
+    return pinPill;
+  };
+  const resizeObserver = window.ResizeObserver && new window.ResizeObserver(positionOnBar);
+  const syncChartBar = () => {
+    const next = chartBar();
+    const control = next?.querySelector('[data-name="go-to-date"]');
+    // The selected-drawing editor also uses .tv-floating-toolbar.
+    const tools = document.querySelector?.('.tv-favorited-drawings-toolbar__widget')?.closest('.tv-floating-toolbar');
+    if (next !== bar || control !== dateControl || tools !== favorites) {
+      resizeObserver?.disconnect();
+      if (tools !== favorites) {
+        releaseFavorites();
+        favorites = tools;
+        favoritesDrag = null;
+      }
+      bar = next;
+      dateControl = control;
+      if (bar) {
+        for (const el of [bar.parentElement, bar, dateControl?.parentElement, pill, favorites]) {
+          if (el) resizeObserver?.observe(el);
+        }
+      }
+    }
+    if (!positionOnBar()) root.className = '';
+  };
   const clampPosition = () => {
+    if (positionOnBar()) return;
     if (!root.style.top && !root.style.left) return;
     const rect = root.getBoundingClientRect();
     const w = rect.width || 160;
@@ -355,26 +485,72 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     toast(liveLocked ? 'LIVE orders locked' : 'LIVE orders armed', liveLocked ? 'ok' : 'err');
   });
 
+  // Own the grip gesture from pointer-down. Native dragging can swallow
+  // mousemove, leaving the docking CSS in force for the whole drag.
+  const onFavoritesStart = e => {
+    if (e.button !== 0 || !favorites?.contains(e.target) || !e.target.closest?.('.tv-floating-toolbar__drag')) return;
+    const r = favorites.getBoundingClientRect();
+    favoritesDrag = { id: e.pointerId, x: e.clientX, y: e.clientY, left: r.left, top: r.top };
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    favorites.setPointerCapture?.(e.pointerId);
+  };
+  const onFavoritesMove = e => {
+    const d = favoritesDrag;
+    if (!d || e.pointerId !== d.id) return;
+    const dx = e.clientX - d.x, dy = e.clientY - d.y;
+    if (!d.moved && Math.hypot(dx, dy) < 3) return;
+    d.moved = true;
+    releaseFavorites();
+    const size = favorites.getBoundingClientRect();
+    favorites.style.left = px(Math.max(0, Math.min(window.innerWidth - size.width, d.left + dx)));
+    favorites.style.top = px(Math.max(0, Math.min(window.innerHeight - size.height, d.top + dy)));
+    e.stopImmediatePropagation();
+  };
+  const onFavoritesEnd = e => {
+    if (!favoritesDrag || e.pointerId !== favoritesDrag.id) return;
+    const moved = favoritesDrag.moved;
+    favoritesDrag = null;
+    if (!moved) return;
+    const bounds = visibleRect(chartBar());
+    favoritesDocked = !!bounds && e.clientX >= bounds.left && e.clientX <= bounds.right &&
+      e.clientY >= bounds.top && e.clientY <= bounds.bottom;
+    try { localStorage.setItem(STORAGE_FAVORITES, favoritesDocked ? 'docked' : 'floating'); } catch { /* ignore */ }
+    syncChartBar();
+  };
+  window.addEventListener('pointerdown', onFavoritesStart, true);
+  window.addEventListener('pointermove', onFavoritesMove, true);
+  window.addEventListener('pointerup', onFavoritesEnd, true);
+  window.addEventListener('pointercancel', onFavoritesEnd, true);
+
   // Drag pill to reposition
-  let drag = null;
   const onDragStart = e => {
-    if (e.target.tagName === 'BUTTON' || e.target.tagName === 'INPUT') return;
+    if (e.button !== 0 || e.target.tagName === 'BUTTON' || e.target.tagName === 'INPUT') return;
     const r = root.getBoundingClientRect();
     drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
   };
   const onDragMove = e => {
     if (!drag) return;
-    const left = Math.max(8, Math.min(window.innerWidth - 140, e.clientX - drag.dx));
-    const top = Math.max(8, Math.min(window.innerHeight - 40, e.clientY - drag.dy));
+    drag.moved = true;
+    root.className = '';
+    const size = pill.getBoundingClientRect();
+    const left = Math.max(8, Math.min(window.innerWidth - size.width - 8, e.clientX - drag.dx));
+    const top = Math.max(8, Math.min(window.innerHeight - size.height - 8, e.clientY - drag.dy));
     root.style.left = left + 'px';
     root.style.top = top + 'px';
     root.style.bottom = 'auto';
   };
   const onDragEnd = () => {
     if (!drag) return;
+    const moved = drag.moved;
     drag = null;
-    const r = root.getBoundingClientRect();
-    try { localStorage.setItem(STORAGE_POS, JSON.stringify({ left: Math.round(r.left), top: Math.round(r.top) })); } catch { /* ignore */ }
+    if (!moved) return;
+    const r = pill.getBoundingClientRect();
+    const bounds = chartBar()?.getBoundingClientRect();
+    const midY = r.top + r.height / 2;
+    docked = !!bounds?.height && midY >= bounds.top && midY <= bounds.bottom && r.right > bounds.left && r.left < bounds.right;
+    syncChartBar();
+    try { localStorage.setItem(STORAGE_POS, JSON.stringify({ left: Math.round(r.left), top: Math.round(r.top), docked })); } catch { /* ignore */ }
   };
   pill.addEventListener('mousedown', onDragStart);
   window.addEventListener('mousemove', onDragMove, true);
@@ -751,6 +927,8 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     } else {
       replayGroup.style.display = 'none';
     }
+    // TradingView can replace the entire bar when switching layouts.
+    syncChartBar();
   };
   refreshStatus();
   const statusInterval = setInterval(refreshStatus, 800);
@@ -796,7 +974,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
 
     const sections = [
       {
-        title: 'Stop (Entry + SL)',
+        title: sample.stopLoss !== undefined ? 'Stop · No new SL when adding' : 'Stop',
         rows: [
           { key: 'buy-stop', side: 'buy', type: 'stop', prefix: 'Buy', label: 'Buy Stop', cls: 'buy' },
           { key: 'sell-stop', side: 'sell', type: 'stop', prefix: 'Sell', label: 'Sell Stop', cls: 'sell' },
@@ -830,7 +1008,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
         left.textContent = row.label;
         const right = document.createElement('span');
         right.textContent = cap.stopLoss !== undefined
-          ? `${fmt(cap.price)} · SL ${fmt(cap.stopLoss)}`
+          ? `${fmt(cap.price)} · Initial SL ${fmt(cap.stopLoss)}`
           : `${fmt(cap.price)}`;
         meta.append(left, right);
 
@@ -925,6 +1103,12 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     helpers: { pacificWallTimeMs, shiftWeekday, shiftMonth, formatPacificDate, formatShortDate },
     dispose() {
       clearInterval(statusInterval);
+      resizeObserver?.disconnect();
+      releaseFavorites();
+      window.removeEventListener('pointerdown', onFavoritesStart, true);
+      window.removeEventListener('pointermove', onFavoritesMove, true);
+      window.removeEventListener('pointerup', onFavoritesEnd, true);
+      window.removeEventListener('pointercancel', onFavoritesEnd, true);
       clearTimeout(toastTimer);
       closeMenu();
       closeReplayPop();

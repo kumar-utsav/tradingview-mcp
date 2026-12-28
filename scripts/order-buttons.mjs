@@ -17,6 +17,11 @@ import { OrderButtonQueue } from '../src/core/order-button-queue.js';
 
 export const socketPath = join(tmpdir(), `tv-order-buttons-${process.getuid()}.sock`);
 
+function orderSummary(result) {
+  const protection = result.scaleIn ? ' · add, no new SL' : result.stopLoss !== undefined ? ` · SL ${result.stopLoss}` : '';
+  return `${result.side} ${result.type} ${result.quantity} @ ${result.price}${protection} · ${result.symbol}`;
+}
+
 export function installKeys(mode, quantities, ownerId, brokerLabel) {
   if (!document.body) { document.addEventListener('DOMContentLoaded', () => installKeys(mode, quantities, ownerId, brokerLabel), { once: true }); return; }
   window.__tvOrderButtons?.dispose();
@@ -245,7 +250,7 @@ export async function serve({ mode, allowLive = false, quantities = [4, 3, 2, 1]
         display(result.uncertain ? 'CHECK ORDERS · ' + result.error : mode === 'dry-run' ? `DRY RUN · would cancel ${result.wouldCancel} pending orders` : `CANCEL ALL · ${result.cancelled} cancelled · ${result.remaining} remaining · ${result.filledDuringCancel} filled during cancellation`);
         return result;
       }
-      const summary = `${result.side} ${result.type} ${result.quantity} @ ${result.price}${result.stopLoss !== undefined ? ` · SL ${result.stopLoss}` : ''} · ${result.symbol}`;
+      const summary = orderSummary(result);
       await display(result.uncertain ? 'CHECK ORDERS · ' + result.error : result.error ? 'REJECTED · ' + result.error : mode === 'dry-run' ? `DRY RUN · ${summary} · nothing submitted` : `${mode.toUpperCase()} · ${summary} · ID ${result.id} · ${result.status === 2 ? 'FILLED' : 'working'} · ${Math.round(result.totalMs)} ms`);
       return result;
     });
@@ -509,7 +514,7 @@ export async function serveAuto({ allowLive = true, lockLive = false, quantities
         notifyTab(tab, msg, result.uncertain ? 'err' : 'ok');
         return result;
       }
-      const summary = `${result.side} ${result.type} ${result.quantity} @ ${result.price}${result.stopLoss !== undefined ? ` · SL ${result.stopLoss}` : ''} · ${result.symbol}`;
+      const summary = orderSummary(result);
       const isErr = !!(result.uncertain || result.error);
       const msg = result.uncertain ? 'CHECK ORDERS · ' + result.error : result.error ? 'REJECTED · ' + result.error : `${result.broker || 'ORDER'} · ${summary} · ${result.status === 2 ? 'FILLED' : 'working'} · ${Math.round(result.totalMs)} ms`;
       notifyTab(tab, msg, isErr ? 'err' : 'ok');

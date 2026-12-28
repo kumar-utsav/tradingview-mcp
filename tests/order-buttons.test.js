@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import net from 'node:net';
+import { performance } from 'node:perf_hooks';
 import { mkdtemp, lstat, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,6 +22,11 @@ function fixture(options = {}) {
     if (options.emptyReportSymbol) return this._transport.getAllChartsTradingData().filter(r => r.symbol).flatMap(r => r.data.orders.map(o => ({ ...o, symbol: r.symbol })));
     return orders;
   } };
+  const replayPositions = { _transport: replayTransport, async get() {
+    const positions = options.positions || [];
+    if (!options.emptyReportSymbol) return positions;
+    return this._transport.getAllChartsTradingData().filter(r => r.symbol).flatMap(r => positions.map(p => ({ ...p, symbol: r.symbol })));
+  } };
   const broker = {
     metainfo: () => ({ id: options.brokerId || 'Paper', title: options.title || 'Paper Trading', configFlags: { supportOrderBrackets: options.supportBrackets !== false, supportStopLoss: options.supportBrackets !== false } }),
     currentAccount: () => options.account || 'demo-account', currentAccountType: () => options.accountType || 'demo', isConnected: () => true,
@@ -29,7 +35,8 @@ function fixture(options = {}) {
     quotesSnapshot: async () => options.quotes || ({ bid: 7614, ask: 7614.5 }),
     createInitialPreOrder: async order => options.addBrackets ? { ...order, stopLoss: 7400 } : options.dropPreparedStop ? { ...order, stopLoss: undefined } : order,
     orders: async () => options.staleReplayCache ? [] : orders,
-    _brokerConnection: { _brokerConnection: { currentAccountApi: () => ({ ordersCapability: replayOrders }) } },
+    positions: async () => options.staleReplayCache ? [] : options.positions || [],
+    _brokerConnection: { _brokerConnection: { currentAccountApi: () => ({ ordersCapability: replayOrders, positionsCapability: replayPositions }) } },
     cancelOrder: async id => {
       cancellations.push(String(id));
       if (options.cancelFails) throw new Error('Cancel connection lost');
@@ -84,6 +91,77 @@ test('native linked stop child also verifies protection', async () => {
   const f = fixture({ childStop: true });
   assert.equal((await f.run(candleStop())).verified, true);
 });
+for (const [side, direction] of [['buy', 1], ['sell', -1]]) {
+  test(side + ' stop adds only the entry and preserves the existing stop', async () => {
+    const positions = [{ symbol: policy.symbol, side: direction, qty: 2 }];
+    const f = fixture({ positions, supportBrackets: false });
+    const original = Object.freeze({ id: 'existing-stop', symbol: policy.symbol, side: -direction, qty: 2, type: 3, status: 6, stopPrice: 7600 });
+    f.orders.push(original);
+    for (const quantity of [1, 2, 3, 4]) {
+      const r = candleStop(side, { quantity });
+      const result = await f.run(r);
+      assert.equal(result.verified, true);
+      assert.equal(result.uncertain, false);
+      assert.equal(result.scaleIn, true);
+      assert.equal('stopLoss' in result, false);
+      const sent = f.calls.at(-1);
+      assert.equal('stopLoss' in sent, false);
+      assert.equal(sent.stopPrice, r.price);
+      assert.equal(sent.qty, quantity);
+      assert.equal(sent.side, direction);
+    }
+    assert.equal(f.orders[0], original);
+    assert.equal(f.orders.length, 5);
+    assert.equal(f.cancellations.length, 0);
+  });
+
+  test(side + ' stop keeps protection for opposite, flat, other-contract and pending-only positions', async () => {
+    const positions = [{ symbol: 'CME_MINI:MNQ1!', side: direction, qty: 4 }, { symbol: policy.symbol, side: -direction, qty: 2 }];
+    const f = fixture({ positions });
+    for (const qty of [2, 0]) {
+      positions[1].qty = qty;
+      const r = candleStop(side);
+      assert.equal((await f.run(r)).stopLoss, r.stopLoss);
+      assert.equal(f.calls.at(-1).stopLoss, r.stopLoss);
+    }
+  });
+}
+
+test('scale-in status follows the resolved contract at execution, including returning to flat', async () => {
+  const symbol = 'CME_MINI:MESH2027';
+  const positions = [];
+  const f = fixture({ positions, symbolMap: { [policy.symbol]: symbol } });
+  const r = candleStop('buy', { brokerId: 'Paper', broker: policy.broker, account: policy.account, accountType: 'demo' });
+  const execute = () => f.run(r, { mode: 'auto' });
+  assert.equal((await execute()).stopLoss, r.stopLoss);
+  positions.push({ symbol, side: 1, qty: 1 });
+  assert.equal((await execute()).scaleIn, true);
+  positions.pop();
+  assert.equal((await execute()).stopLoss, r.stopLoss);
+});
+
+test('unknown or changing position state prevents candle stop submission', async () => {
+  const long = { symbol: policy.symbol, side: 1, qty: 2 };
+  for (const snapshots of [[null], [[{ ...long, side: undefined }]], [[long], []], [[], [long]]]) {
+    const f = fixture();
+    f.broker.positions = async () => snapshots.shift();
+    await assert.rejects(f.run(candleStop()), /position/i);
+    assert.equal(f.calls.length, 0);
+  }
+});
+
+test('a scale-in rejects inherited brackets and flags unexpected linked stops after submission', async () => {
+  const positions = [{ symbol: policy.symbol, side: 1, qty: 1 }];
+  const f = fixture({ positions, addBrackets: true });
+  await assert.rejects(f.run(candleStop()), /defaults changed/);
+  assert.equal(f.calls.length, 0);
+  const g = fixture({ positions, childStop: true });
+  const result = await g.run(candleStop());
+  assert.equal(result.uncertain, true);
+  assert.match(result.error, /unexpected stop-loss/i);
+  assert.equal(g.calls.length, 1);
+});
+
 for (const [name, r, options] of [
   ['missing protective stop', candleStop('buy', { stopLoss: undefined }), {}],
   ['stop on the entry side', candleStop('buy', { stopLoss: 8001 }), {}],
@@ -166,6 +244,16 @@ test('uncertain result blocks subsequent queued submissions', async () => {
 const replayPolicy = { ...policy, mode: 'replay', broker: 'Replay Broker', replaySession: 'replay-session' };
 const replayRequest = overrides => request({ replaySession: 'replay-session', replayTime: 1700000000, ...overrides });
 const replayOptions = { brokerId: 'REPLAYBROKER', title: 'Replay Broker', inReplay: true };
+
+test('paused Replay reads adds from native positions with blank chart-host symbols', async () => {
+  const widget = { id: () => 'right', model: () => ({ id: () => 'right-model', mainSeries: () => ({ symbol: () => policy.symbol }) }) };
+  const f = fixture({ ...replayOptions, emptyReportSymbol: true, staleReplayCache: true, chartWidgets: [widget], positions: [{ side: -1, qty: 3 }] });
+  const result = await f.run(replayRequest(candleStop('sell', { chartId: 'right' })), replayPolicy);
+  assert.equal(result.verified, true);
+  assert.equal(result.scaleIn, true);
+  assert.equal('stopLoss' in f.calls[0], false);
+  assert.equal(f.replayTransport.getAllChartsTradingData()[0].symbol, '');
+});
 
 test('two MES panes verify replay brackets when the native report omits its symbol', async () => {
   const widget = id => ({ id: () => id, model: () => ({ id: () => id + '-model', mainSeries: () => ({ symbol: () => policy.symbol }) }) });
