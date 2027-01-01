@@ -945,15 +945,33 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
     const api = window.__tvOrderButtons;
     if (!api) return;
     api.setPointer?.(clientX, clientY);
+    const defaultQty = sortedQtys[sortedQtys.length - 1];
     const previews = {};
+    const previewsByQty = {};
     try {
       for (const [side, type] of [['buy', 'stop'], ['sell', 'stop'], ['buy', 'limit'], ['sell', 'limit']]) {
-        previews[`${side}-${type}`] = api.capture(true, side, type);
+        const key = `${side}-${type}`;
+        if (type === 'stop') {
+          previewsByQty[key] = {};
+          for (const qty of sortedQtys) {
+            previewsByQty[key][qty] = api.capture(true, side, type, qty);
+          }
+          previews[key] = previewsByQty[key][defaultQty];
+        } else {
+          previews[key] = api.capture(true, side, type, defaultQty);
+        }
       }
     } catch (err) {
       toast(err.message, 'err');
       return;
     }
+    const formatMeta = c => {
+      if (c.stopLoss === undefined) return `${fmt(c.price)}`;
+      const tp = c.takeProfit !== undefined
+        ? (c.takeProfitQty !== undefined ? ` · TP ${c.takeProfitQty} @ ${fmt(c.takeProfit)}` : ` · TP ${fmt(c.takeProfit)}`)
+        : '';
+      return `${fmt(c.price)} · SL ${fmt(c.stopLoss)}${tp}`;
+    };
     const sample = previews['buy-stop'];
     const shortSym = (sample.chartSymbol || '').split(':').pop();
     const menu = document.createElement('div');
@@ -974,7 +992,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
 
     const sections = [
       {
-        title: sample.stopLoss !== undefined ? 'Stop · No new SL when adding' : 'Stop',
+        title: sample.stopLoss !== undefined ? 'Stop · No new SL/TP when adding' : 'Stop',
         rows: [
           { key: 'buy-stop', side: 'buy', type: 'stop', prefix: 'Buy', label: 'Buy Stop', cls: 'buy' },
           { key: 'sell-stop', side: 'sell', type: 'stop', prefix: 'Sell', label: 'Sell Stop', cls: 'sell' },
@@ -998,7 +1016,8 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
       secEl.appendChild(secTitle);
 
       for (const row of sec.rows) {
-        const cap = previews[row.key];
+        const defaultCap = previews[row.key];
+        const byQty = previewsByQty[row.key];
         const group = document.createElement('div');
         group.className = 'tv-hud-order-group';
 
@@ -1007,17 +1026,22 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
         const left = document.createElement('span');
         left.textContent = row.label;
         const right = document.createElement('span');
-        right.textContent = cap.stopLoss !== undefined
-          ? `${fmt(cap.price)} · Initial SL ${fmt(cap.stopLoss)}`
-          : `${fmt(cap.price)}`;
+        right.textContent = formatMeta(defaultCap);
         meta.append(left, right);
 
         const grid = document.createElement('div');
         grid.className = 'tv-hud-qty-grid';
         for (const qty of sortedQtys) {
+          const qtyCap = byQty ? byQty[qty] : defaultCap;
           const btn = document.createElement('button');
           btn.className = `tv-hud-order-btn ${row.cls}`;
           btn.textContent = `${row.prefix} ${qty}`;
+          if (qtyCap.stopLoss !== undefined) {
+            btn.title = `${row.label} ${qty} · ${formatMeta(qtyCap)}`;
+            btn.addEventListener('mouseenter', () => { right.textContent = formatMeta(qtyCap); });
+            btn.addEventListener('mouseleave', () => { right.textContent = formatMeta(defaultCap); });
+            btn.addEventListener('focus', () => { right.textContent = formatMeta(qtyCap); });
+          }
           btn.addEventListener('click', ev => {
             ev.stopPropagation();
             closeMenu();
@@ -1026,7 +1050,7 @@ export function installOrderHud(ownerId, quantities = [4, 3, 2, 1], options = {}
               side: row.side,
               type: row.type,
               quantity: qty,
-              ...cap,
+              ...qtyCap,
               capturedAt: Date.now(),
               liveLocked,
             });

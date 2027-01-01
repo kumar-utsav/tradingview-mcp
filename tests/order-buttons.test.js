@@ -31,9 +31,15 @@ function fixture(options = {}) {
     metainfo: () => ({ id: options.brokerId || 'Paper', title: options.title || 'Paper Trading', configFlags: { supportOrderBrackets: options.supportBrackets !== false, supportStopLoss: options.supportBrackets !== false } }),
     currentAccount: () => options.account || 'demo-account', currentAccountType: () => options.accountType || 'demo', isConnected: () => true,
     sessionId: () => options.session || 'replay-session',
-    symbolInfo: async () => ({ minTick: .25, qty: { min: 1, max: 100, step: 1 } }),
+    symbolInfo: async () => ({
+      minTick: .25,
+      pipSize: options.pipSize ?? .25,
+      pipValue: options.pipValue ?? 1.25,
+      ...(options.symbolType ? { type: options.symbolType } : {}),
+      qty: { min: 1, max: 100, step: 1 },
+    }),
     quotesSnapshot: async () => options.quotes || ({ bid: 7614, ask: 7614.5 }),
-    createInitialPreOrder: async order => options.addBrackets ? { ...order, stopLoss: 7400 } : options.dropPreparedStop ? { ...order, stopLoss: undefined } : order,
+    createInitialPreOrder: async order => options.addBrackets ? { ...order, stopLoss: 7400 } : options.addTakeProfit ? { ...order, takeProfit: 8500 } : options.mutateTpLimit && order.type === 1 ? { ...order, qty: order.qty + 1 } : options.dropPreparedStop ? { ...order, stopLoss: undefined } : order,
     orders: async () => options.staleReplayCache ? [] : orders,
     positions: async () => options.staleReplayCache ? [] : options.positions || [],
     _brokerConnection: { _brokerConnection: { currentAccountApi: () => ({ ordersCapability: replayOrders, positionsCapability: replayPositions }) } },
@@ -46,15 +52,20 @@ function fixture(options = {}) {
     },
     placeOrder: async order => {
       if (options.facadeRejects && order.qty === 4) return broker._brokerConnection.placeOrder(order).catch(() => false);
+      if (options.rejectTpLimit && order.type === 1) return broker._brokerConnection.placeOrder(order).catch(() => false);
       calls.push({ ...order });
-      if (options.throws) throw new Error('network lost');
-      orders.push({ ...order, id: String(orders.length + 1), status: options.orderStatus || 6, message: options.orderMessage });
-      if (options.omitReadbackStop || options.childStop) delete orders.at(-1).stopLoss;
-      if (options.childStop) orders.push({ id: 'protective-stop', parentId: orders.at(-1).id, symbol: order.symbol, qty: order.qty, side: -order.side, type: 3, stopPrice: order.stopLoss, status: 6 });
+      if (options.throws || (options.throwsOnTpLimit && order.type === 1)) throw new Error('network lost');
+      if (options.omitReadbackTpLimit && order.type === 1) return undefined;
+      orders.push({ ...order, id: String(orders.length + 1), status: (options.tpOrderStatus && order.type === 1) ? options.tpOrderStatus : (options.orderStatus || 6), message: options.orderMessage });
+      if (options.omitReadbackStop || (options.childStop && order.stopLoss != null)) delete orders.at(-1).stopLoss;
+      if (options.childStop && (order.stopLoss != null || options.unexpectedChildStop)) {
+        const parentId = orders.at(-1).id;
+        orders.push({ id: 'protective-stop-' + parentId, parentId, symbol: order.symbol, qty: order.qty, side: -order.side, type: 3, stopPrice: order.stopLoss, status: 6 });
+      }
       return undefined; // Desktop adapter can return no ID; read-back must work.
     },
   };
-  if (options.facadeRejects) broker._brokerConnection.placeOrder = async order => { if (options.acceptBeforeError) orders.push({ ...order, id: 'accepted-despite-error', status: 6 }); throw Object.assign(new Error(options.facadeFailureMessage || 'Not enough buying power'), options.facadeErrorDetails); };
+  if (options.facadeRejects || options.rejectTpLimit) broker._brokerConnection.placeOrder = async order => { if (options.acceptBeforeError) orders.push({ ...order, id: 'accepted-despite-error', status: 6 }); throw Object.assign(new Error(options.facadeFailureMessage || 'Not enough buying power'), options.facadeErrorDetails); };
   const trading = { activeBroker: () => broker, isInReplay: () => ({ value: () => !!options.inReplay }), linking: () => ({ value: () => ({ symbol: policy.symbol }) }), getActualSymbol: async symbol => ({ symbol: options.symbolMap?.[symbol] || symbol }) };
   const replay = { isReplayStarted: () => ({ value: () => options.replayStarted !== false }), currentDate: () => ({ value: () => options.replayTime ?? 1700000000 }) };
   const fn = vm.runInNewContext(`(${orderInPage.toString()})`, { window: { TradingViewApi: { _chartWidgetCollection: { getAll: () => options.chartWidgets || [] }, _tradingService: { trading: () => trading }, _replayApi: options.modernReplay ? null : replay, _loadReplayController: async () => ({ controller: { isReplayStarted: replay.isReplayStarted, replayCurrentDate: replay.currentDate } }) } }, performance, Date, setTimeout });
@@ -74,25 +85,173 @@ test('opposite-side and repeated orders retain each prior order with unique IDs'
   assert.ok(f.calls.every(o => !o.id && !o.parentId && !o.stopLoss && !o.takeProfit));
 });
 
-const candleStop = (side = 'buy', overrides = {}) => request({ side, type: 'stop', priceSource: 'candle',
-  candle: { time: 1700000000, high: 8000, low: 7500, tickSize: 0.25 },
-  price: side === 'buy' ? 8000.5 : 7499.5, stopLoss: side === 'buy' ? 7499.5 : 8000.5, ...overrides });
-test('candle stop entries include their opposite-candle protective stop for every size and side', async () => {
+const candleStop = (side = 'buy', overrides = {}) => {
+  const high = overrides.candle?.high ?? 8000;
+  const low = overrides.candle?.low ?? 7500;
+  const tick = overrides.candle?.tickSize ?? 0.25;
+  const pointValue = overrides.candle?.pointValue ?? 5;
+  const quantity = overrides.quantity ?? 4;
+  const entry = side === 'buy'
+    ? Number(((Math.ceil(high / tick - 1e-8) + 2) * tick).toFixed(8))
+    : Number(((Math.floor(low / tick + 1e-8) - 2) * tick).toFixed(8));
+  const candleSl = side === 'buy'
+    ? Number(((Math.floor(low / tick + 1e-8) - 2) * tick).toFixed(8))
+    : Number(((Math.ceil(high / tick - 1e-8) + 2) * tick).toFixed(8));
+  const riskTicks = Math.max(Math.round(Math.abs(entry - candleSl) / tick), Math.ceil(200 / (pointValue * tick * quantity) - 1e-9));
+  const riskDist = riskTicks * tick;
+  const stopLoss = Number((side === 'buy' ? entry - riskDist : entry + riskDist).toFixed(8));
+  const takeProfit = Number((side === 'buy' ? entry + riskDist * 2 : entry - riskDist * 2).toFixed(8));
+  const takeProfitQty = Math.ceil(quantity / 2);
+  return request({
+    side, type: 'stop', priceSource: 'candle', quantity,
+    candle: { time: 1700000000, high, low, tickSize: tick, pointValue },
+    price: entry, stopLoss, takeProfit, takeProfitQty, ...overrides,
+  });
+};
+test('candle stop entries place entry+SL (no native TP) plus a separate opposite-side 50%-rounded-up limit at 2R', async () => {
   const f = fixture();
-  for (const side of ['buy', 'sell']) for (const quantity of [4, 3, 2, 1]) {
+  const expectedPartial = { 4: 2, 3: 2, 2: 1, 1: 1, 7: 4 };
+  for (const side of ['buy', 'sell']) for (const quantity of [4, 3, 2, 1, 7]) {
     const r = candleStop(side, { quantity }), result = await f.run(r);
-    assert.equal(result.verified, true); assert.equal(result.stopLoss, r.stopLoss);
-    assert.equal(f.calls.at(-1).stopLoss, r.stopLoss);
-    assert.equal(f.calls.at(-1).takeProfit, undefined);
+    assert.equal(result.verified, true);
+    assert.equal(result.stopLoss, r.stopLoss);
+    assert.equal(result.takeProfit, r.takeProfit);
+    assert.equal(result.takeProfitQty, expectedPartial[quantity]);
+    assert.ok(result.id && result.takeProfitId && result.id !== result.takeProfitId);
+    const entryCall = f.calls.at(-2);
+    const tpCall = f.calls.at(-1);
+    assert.equal(entryCall.type, 3);
+    assert.equal(entryCall.side, side === 'buy' ? 1 : -1);
+    assert.equal(entryCall.qty, quantity);
+    assert.equal(entryCall.stopLoss, r.stopLoss);
+    assert.equal(entryCall.takeProfit, undefined);
+    assert.equal(tpCall.type, 1);
+    assert.equal(tpCall.side, side === 'buy' ? -1 : 1);
+    assert.equal(tpCall.qty, expectedPartial[quantity]);
+    assert.equal(tpCall.limitPrice, r.takeProfit);
+    assert.equal(tpCall.stopLoss, undefined);
+    assert.equal(tpCall.takeProfit, undefined);
   }
-  assert.equal(f.calls.length, 8); assert.equal(f.cancellations.length, 0);
+  assert.equal(f.calls.length, 20); assert.equal(f.cancellations.length, 0);
 });
-test('native linked stop child also verifies protection', async () => {
+test('candle stop widens SL to exact $200 risk floor when 2-tick loss < $200 and places partial 2R limit', async () => {
+  // MES (tick 0.25, pointValue 5): 4-point candle -> 2-tick span is 5 pts = $100 for 4 contracts (< $200).
+  // Floor widens risk to 10 pts ($200 exact) and places opposite 2-contract limit at 20 pts (2R).
+  const f = fixture({ quotes: { bid: 7500, ask: 7500.25 } });
+  const buySmall = candleStop('buy', { quantity: 4, candle: { time: 1700000000, high: 7502, low: 7498, tickSize: 0.25, pointValue: 5 } });
+  assert.equal(buySmall.price, 7502.5);
+  assert.equal(buySmall.stopLoss, 7492.5); // 10 pts * $5 * 4 = $200
+  assert.equal(buySmall.takeProfit, 7522.5); // 20 pts = 2R
+  assert.equal(buySmall.takeProfitQty, 2);
+  const rBuy = await f.run(buySmall);
+  assert.equal(rBuy.verified, true);
+  assert.equal(rBuy.stopLoss, 7492.5);
+  assert.equal(rBuy.takeProfit, 7522.5);
+  assert.equal(rBuy.takeProfitQty, 2);
+  assert.equal(f.calls.at(-1).side, -1);
+  assert.equal(f.calls.at(-1).type, 1);
+  assert.equal(f.calls.at(-1).qty, 2);
+  assert.equal(f.calls.at(-1).limitPrice, 7522.5);
+
+  const sellSmall = candleStop('sell', { quantity: 4, candle: { time: 1700000000, high: 7502, low: 7498, tickSize: 0.25, pointValue: 5 } });
+  assert.equal(sellSmall.price, 7497.5);
+  assert.equal(sellSmall.stopLoss, 7507.5); // $200 risk
+  assert.equal(sellSmall.takeProfit, 7477.5); // 2R
+  const rSell = await f.run(sellSmall);
+  assert.equal(rSell.verified, true);
+  assert.equal(rSell.stopLoss, 7507.5);
+  assert.equal(rSell.takeProfit, 7477.5);
+  assert.equal(f.calls.at(-1).side, 1);
+  assert.equal(f.calls.at(-1).type, 1);
+  assert.equal(f.calls.at(-1).qty, 2);
+  assert.equal(f.calls.at(-1).limitPrice, 7477.5);
+
+  // Large candle: 15-point candle -> 2-tick span is 16 pts = $320 for 4 contracts (>= $200), keep 2-tick SL and 2R partial limit.
+  const buyLarge = candleStop('buy', { quantity: 4, candle: { time: 1700000000, high: 7515, low: 7500, tickSize: 0.25, pointValue: 5 } });
+  assert.equal(buyLarge.price, 7515.5);
+  assert.equal(buyLarge.stopLoss, 7499.5); // 16 pts = $320
+  assert.equal(buyLarge.takeProfit, 7547.5); // 32 pts = 2R
+  const rLarge = await f.run(buyLarge);
+  assert.equal(rLarge.verified, true);
+  assert.equal(rLarge.stopLoss, 7499.5);
+  assert.equal(rLarge.takeProfit, 7547.5);
+  assert.equal(rLarge.takeProfitQty, 2);
+
+  // Same 15-point candle with 2 contracts: 16 pts * $5 * 2 = $160 (< $200) -> widens to 20 pts ($200) and 40 pts TP (qty 1).
+  const buyTwo = candleStop('buy', { quantity: 2, candle: { time: 1700000000, high: 7515, low: 7500, tickSize: 0.25, pointValue: 5 } });
+  assert.equal(buyTwo.stopLoss, 7495.5);
+  assert.equal(buyTwo.takeProfit, 7555.5);
+  assert.equal(buyTwo.takeProfitQty, 1);
+  assert.equal((await f.run(buyTwo)).verified, true);
+
+  // Exact $200 boundary: 9-point candle -> 2-tick span is 10 pts = $200 for 4 contracts -> keeps exact candle SL.
+  const exactBoundary = candleStop('buy', { quantity: 4, candle: { time: 1700000000, high: 7509, low: 7500, tickSize: 0.25, pointValue: 5 } });
+  assert.equal(exactBoundary.price, 7509.5);
+  assert.equal(exactBoundary.stopLoss, 7499.5);
+  assert.equal(exactBoundary.takeProfit, 7529.5);
+  assert.equal((await f.run(exactBoundary)).verified, true);
+
+  // Non-divisible quantity: 3 MES contracts ($3.75/tick) -> ceil(200 / 3.75) = 54 ticks (13.5 pts = $202.50 risk), partial TP qty = ceil(3/2) = 2.
+  const threeContracts = candleStop('buy', { quantity: 3, candle: { time: 1700000000, high: 7502, low: 7498, tickSize: 0.25, pointValue: 5 } });
+  assert.equal(threeContracts.stopLoss, 7489);
+  assert.equal(threeContracts.takeProfit, 7529.5);
+  assert.equal(threeContracts.takeProfitQty, 2);
+  const rThree = await f.run(threeContracts);
+  assert.equal(rThree.verified, true);
+  assert.equal(f.calls.at(-1).qty, 2);
+});
+test('native linked stop child verifies entry protection and still places separate partial TP limit', async () => {
   const f = fixture({ childStop: true });
-  assert.equal((await f.run(candleStop())).verified, true);
+  const res = await f.run(candleStop());
+  assert.equal(res.verified, true);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[0].stopLoss, res.stopLoss);
+  assert.equal(f.calls[0].takeProfit, undefined);
+  assert.equal(f.calls[1].type, 1);
+  assert.equal(f.calls[1].side, -1);
+  assert.equal(f.calls[1].qty, 2);
+  assert.equal(f.calls[1].limitPrice, res.takeProfit);
+});
+test('an acknowledged entry without verified SL or unverified partial TP blocks the next queued entry', async () => {
+  await Promise.all([
+    { flag: { omitReadbackStop: true }, expectedCalls: 1 },
+    { flag: { omitReadbackTpLimit: true }, expectedCalls: 2 },
+  ].map(async ({ flag, expectedCalls }) => {
+    const f = fixture(flag), q = new OrderButtonQueue();
+    const result = await q.enqueue({ ...candleStop(), id: 'bracket-one' }, r => f.run(r));
+    assert.equal(result.verified, false); assert.equal(result.uncertain, true);
+    assert.match(result.error, /stop.loss|partial TP|protection/i); assert.equal(q.blocked, true);
+    await assert.rejects(q.enqueue({ ...candleStop(), id: 'bracket-two' }, r => f.run(r)));
+    assert.equal(f.calls.length, expectedCalls);
+  }));
+});
+test('partial TP limit rejection or transport failure reports entry ID and handles queue state safely', async () => {
+  const rejected = fixture({ rejectTpLimit: true, facadeFailureMessage: 'Margin limit reached' });
+  const q1 = new OrderButtonQueue();
+  const r1 = await q1.enqueue({ ...candleStop(), id: 'tp-rej' }, r => rejected.run(r));
+  assert.equal(r1.submitted, true);
+  assert.ok(r1.id);
+  assert.equal(r1.verified, false);
+  assert.equal(r1.takeProfitRejected, true);
+  assert.equal(r1.uncertain, false);
+  assert.match(r1.error, /partial TP limit rejected.*Margin limit reached/i);
+  assert.equal(q1.blocked, false);
+
+  const tpStatusRejected = fixture({ tpOrderStatus: 5, orderMessage: 'Limit rejected' });
+  const r2 = await tpStatusRejected.run(candleStop());
+  assert.equal(r2.submitted, true);
+  assert.equal(r2.takeProfitRejected, true);
+  assert.equal(r2.uncertain, false);
+
+  const tpTransportErr = fixture({ throwsOnTpLimit: true });
+  const q3 = new OrderButtonQueue();
+  const r3 = await q3.enqueue({ ...candleStop(), id: 'tp-err' }, r => tpTransportErr.run(r));
+  assert.equal(r3.submitted, true);
+  assert.equal(r3.uncertain, true);
+  assert.equal(q3.blocked, true);
 });
 for (const [side, direction] of [['buy', 1], ['sell', -1]]) {
-  test(side + ' stop adds only the entry and preserves the existing stop', async () => {
+  test(side + ' stop adds only the entry and preserves the existing stop without placing a partial TP', async () => {
     const positions = [{ symbol: policy.symbol, side: direction, qty: 2 }];
     const f = fixture({ positions, supportBrackets: false });
     const original = Object.freeze({ id: 'existing-stop', symbol: policy.symbol, side: -direction, qty: 2, type: 3, status: 6, stopPrice: 7600 });
@@ -104,25 +263,36 @@ for (const [side, direction] of [['buy', 1], ['sell', -1]]) {
       assert.equal(result.uncertain, false);
       assert.equal(result.scaleIn, true);
       assert.equal('stopLoss' in result, false);
+      assert.equal('takeProfit' in result, false);
+      assert.equal('takeProfitQty' in result, false);
       const sent = f.calls.at(-1);
       assert.equal('stopLoss' in sent, false);
+      assert.equal('takeProfit' in sent, false);
       assert.equal(sent.stopPrice, r.price);
       assert.equal(sent.qty, quantity);
       assert.equal(sent.side, direction);
     }
+    assert.equal(f.calls.length, 4);
     assert.equal(f.orders[0], original);
     assert.equal(f.orders.length, 5);
     assert.equal(f.cancellations.length, 0);
   });
 
-  test(side + ' stop keeps protection for opposite, flat, other-contract and pending-only positions', async () => {
+  test(side + ' stop keeps protection and partial TP for opposite, flat, other-contract and pending-only positions', async () => {
     const positions = [{ symbol: 'CME_MINI:MNQ1!', side: direction, qty: 4 }, { symbol: policy.symbol, side: -direction, qty: 2 }];
     const f = fixture({ positions });
     for (const qty of [2, 0]) {
       positions[1].qty = qty;
       const r = candleStop(side);
-      assert.equal((await f.run(r)).stopLoss, r.stopLoss);
-      assert.equal(f.calls.at(-1).stopLoss, r.stopLoss);
+      const res = await f.run(r);
+      assert.equal(res.stopLoss, r.stopLoss);
+      assert.equal(res.takeProfit, r.takeProfit);
+      assert.equal(res.takeProfitQty, 2);
+      assert.equal(f.calls.at(-2).stopLoss, r.stopLoss);
+      assert.equal(f.calls.at(-2).takeProfit, undefined);
+      assert.equal(f.calls.at(-1).limitPrice, r.takeProfit);
+      assert.equal(f.calls.at(-1).qty, 2);
+      assert.equal(f.calls.at(-1).side, -direction);
     }
   });
 }
@@ -150,36 +320,45 @@ test('unknown or changing position state prevents candle stop submission', async
   }
 });
 
-test('a scale-in rejects inherited brackets and flags unexpected linked stops after submission', async () => {
+test('a scale-in rejects inherited brackets and flags unexpected linked stops or take-profits after submission', async () => {
   const positions = [{ symbol: policy.symbol, side: 1, qty: 1 }];
   const f = fixture({ positions, addBrackets: true });
   await assert.rejects(f.run(candleStop()), /defaults changed/);
   assert.equal(f.calls.length, 0);
-  const g = fixture({ positions, childStop: true });
+  const fTp = fixture({ positions, addTakeProfit: true });
+  await assert.rejects(fTp.run(candleStop()), /defaults changed/);
+  assert.equal(fTp.calls.length, 0);
+  const g = fixture({ positions, childStop: true, unexpectedChildStop: true });
   const result = await g.run(candleStop());
   assert.equal(result.uncertain, true);
-  assert.match(result.error, /unexpected stop-loss/i);
+  assert.match(result.error, /unexpected bracket/i);
   assert.equal(g.calls.length, 1);
 });
 
 for (const [name, r, options] of [
   ['missing protective stop', candleStop('buy', { stopLoss: undefined }), {}],
+  ['missing take-profit', candleStop('buy', { takeProfit: undefined }), {}],
+  ['wrong take-profit ratio', candleStop('buy', { takeProfit: 8500 }), {}],
+  ['wrong partial take-profit quantity', candleStop('buy', { takeProfitQty: 4 }), {}],
   ['stop on the entry side', candleStop('buy', { stopLoss: 8001 }), {}],
-  ['mismatched chart ticks', candleStop('buy', { candle: { time: 1700000000, high: 8000, low: 7500, tickSize: 1 } }), {}],
+  ['mismatched chart ticks', candleStop('buy', { candle: { time: 1700000000, high: 8000, low: 7500, tickSize: 1, pointValue: 5 } }), {}],
+  ['mismatched chart point value', candleStop('buy', { candle: { time: 1700000000, high: 8000, low: 7500, tickSize: 0.25, pointValue: 2 } }), {}],
   ['bracket on a limit entry', candleStop('buy', { type: 'limit' }), {}],
   ['bracket on a crosshair entry', candleStop('buy', { priceSource: 'crosshair' }), {}],
   ['unsupported native brackets', candleStop(), { supportBrackets: false }],
-  ['broker removes protection', candleStop(), { dropPreparedStop: true }],
+  ['broker removes stop protection', candleStop(), { dropPreparedStop: true }],
+  ['broker adds native take-profit to entry', candleStop(), { addTakeProfit: true }],
+  ['broker mutates partial take-profit limit', candleStop(), { mutateTpLimit: true }],
 ]) test(name + ' is rejected before placing the entry', async () => {
   const f = fixture(options); await assert.rejects(f.run(r)); assert.equal(f.calls.length, 0);
 });
-test('an acknowledged entry without verified protection blocks the next queued entry', async () => {
-  const f = fixture({ omitReadbackStop: true }), q = new OrderButtonQueue();
-  const result = await q.enqueue({ ...candleStop(), id: 'bracket-one' }, r => f.run(r));
-  assert.equal(result.verified, false); assert.equal(result.uncertain, true);
-  assert.match(result.error, /stop.loss|protection/i); assert.equal(q.blocked, true);
-  await assert.rejects(q.enqueue({ ...candleStop(), id: 'bracket-two' }, r => f.run(r)));
-  assert.equal(f.calls.length, 1);
+test('non-positive calculated bracket prices are rejected before submission', async () => {
+  // Low-priced equity ($10) with qty=1: $200 SL would be negative (-$189.98), so reject cleanly before broker submission.
+  const f = fixture({ quotes: { bid: 9.5, ask: 9.6 }, pipSize: 0.01, pipValue: 0.01, symbolType: 'stock' });
+  f.broker.symbolInfo = async () => ({ minTick: 0.01, pipSize: 0.01, pipValue: 0.01, type: 'stock', qty: { min: 1, max: 100, step: 1 } });
+  const lowCandle = candleStop('buy', { quantity: 1, candle: { time: 1700000000, high: 10, low: 9.8, tickSize: 0.01, pointValue: 1 } });
+  await assert.rejects(f.run(lowCandle), /non-positive/i);
+  assert.equal(f.calls.length, 0);
 });
 
 for (const [name, r, options, p, error] of [
@@ -261,7 +440,7 @@ test('two MES panes verify replay brackets when the native report omits its symb
   const p = { ...replayPolicy, broker: 'Replay Trading', charts: ['left', 'right'].map(id => ({ id, chartSymbol: policy.symbol, symbol: policy.symbol })) };
   const result = await f.run(replayRequest(candleStop('buy', { chartId: 'right' })), p);
   assert.equal(result.verified, true); assert.equal(result.uncertain, false);
-  assert.equal(result.stopLoss, 7499.5); assert.equal(f.calls.length, 1);
+  assert.equal(result.stopLoss, 7499.5); assert.equal(result.takeProfitQty, 2); assert.equal(f.calls.length, 2);
   assert.equal(f.replayTransport.getAllChartsTradingData()[0].symbol, '', 'Native report is not rewritten');
 });
 
@@ -271,14 +450,15 @@ test('missing replay symbols are never inferred from an unrelated chart host', a
   assert.equal(f.calls.length, 0);
 });
 
-test('modern Replay acknowledges the candle stop bracket through its native order store', async () => {
+test('modern Replay acknowledges the candle stop bracket and separate partial TP limit through its native order store', async () => {
   const f = fixture({ ...replayOptions, title: 'Replay Trading', modernReplay: true, staleReplayCache: true, childStop: true });
   for (const side of ['buy', 'sell']) {
     const result = await f.run(replayRequest(candleStop(side)), { ...replayPolicy, broker: 'Replay Trading' });
     assert.equal(result.verified, true); assert.equal(result.uncertain, false);
     assert.equal(result.stopLoss, side === 'buy' ? 7499.5 : 8000.5);
+    assert.equal(result.takeProfitQty, 2);
   }
-  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls.length, 4);
 });
 
 test('paused Replay uses its current native order store despite stale facade cache', async () => {
@@ -523,7 +703,12 @@ function multiChartCaptureFixture(options = {}) {
     const series = { symbol: () => symbol, ...(options.useProSymbol && proName ? { proSymbol: () => proName } : {}),
       firstValue: () => 1, priceScale: () => ({ coordinateToPrice: y => base + y }),
       bars: () => ({ valueAt: index => options.bars?.[id]?.[index] ?? null }),
-      symbolInfo: () => ({ minmov: options.minmov ?? 25, pricescale: options.pricescale ?? 100, ...(proName ? { pro_name: proName } : {}) }) };
+      symbolInfo: () => ({
+        minmov: options.minmov ?? 25,
+        pricescale: options.pricescale ?? 100,
+        pointvalue: 'pointvalue' in options ? options.pointvalue : 5,
+        ...(proName ? { pro_name: proName } : {}),
+      }) };
     const pane = { state: () => ({ dataSources: () => [series] }), height: () => 500,
       canvasElement: () => ({ getBoundingClientRect: () => ({ left, right: left + 400, top: 0, bottom: 500, height: 500 }) }) };
     return { id: () => id, model: () => ({ mainSeries: () => series, timeScale: () => ({ width: () => options.timeWidth || 400, coordinateToIndex: x => Math.round(x / 10) }) }), paneWidgets: () => [pane] };
@@ -557,18 +742,33 @@ test('cursor capture chooses the hovered chart, symbol and price scale without c
   assert.throws(() => f.capture(450, 100), /cursor over/);
 });
 
-test('highlighted candle prices all four shortcuts two ticks beyond its high or low, regardless of pointer Y', () => {
+test('highlighted candle prices all four shortcuts two ticks beyond its high or low, with $200 min SL and 2R TP on stops', () => {
   const f = multiChartCaptureFixture({ bars: { right: { 10: [1700000000, 7500, 7502, 7498, 7501] } } });
   const rules = [['F13', 'buy', 'limit', 7497.5], ['F14', 'buy', 'stop', 7502.5], ['F15', 'sell', 'limit', 7502.5], ['F16', 'sell', 'stop', 7497.5]];
+  // MES (tick=0.25, pointValue=5): 4-point candle -> 2-tick span is 5 pts ($100 at qty 4, < $200 for all sizes 1..4).
+  const expectedRiskPts = { 4: 10, 3: 13.5, 2: 20, 1: 40 };
   for (const [code, side, type, price] of rules) for (const [ctrl, shift, quantity] of [[false, false, 4], [false, true, 3], [true, false, 2], [true, true, 1]]) {
     const r = f.press(600, 100, code, ctrl, shift);
     assert.ok(r);
     assert.equal(r.side, side); assert.equal(r.type, type); assert.equal(r.quantity, quantity);
     assert.equal(r.price, price); assert.equal(r.priceSource, 'candle');
-    assert.equal(r.stopLoss, type === 'stop' ? (side === 'buy' ? 7497.5 : 7502.5) : undefined);
-    assert.equal(r.candle.time, 1700000000); assert.equal(r.chartId, 'right');
+    const dist = expectedRiskPts[quantity];
+    assert.equal(r.stopLoss, type === 'stop' ? (side === 'buy' ? price - dist : price + dist) : undefined);
+    assert.equal(r.takeProfit, type === 'stop' ? (side === 'buy' ? price + dist * 2 : price - dist * 2) : undefined);
+    assert.equal(r.takeProfitQty, type === 'stop' ? Math.ceil(quantity / 2) : undefined);
+    assert.equal(r.candle.time, 1700000000); assert.equal(r.candle.pointValue, 5); assert.equal(r.chartId, 'right');
   }
   assert.equal(f.capture(600, 400, 'buy', 'stop').price, 7502.5);
+
+  // Large candle where 2-tick span >= $200 for 4 contracts (15-point candle -> 16-point span = $320):
+  const large = multiChartCaptureFixture({ bars: { right: { 10: [1700000000, 7500, 7515, 7500, 7512] } } });
+  const r4 = large.press(600, 100, 'F14', false, false);
+  assert.equal(r4.price, 7515.5);
+  assert.equal(r4.stopLoss, 7499.5); // keeps 2-tick candle SL ($320)
+  assert.equal(r4.takeProfit, 7547.5); // 2R = $640
+  const r2 = large.press(600, 100, 'F14', true, false); // 2 contracts: 16 pts = $160 < $200 -> widens to 20 pts ($200)
+  assert.equal(r2.stopLoss, 7495.5);
+  assert.equal(r2.takeProfit, 7555.5);
 });
 
 test('empty chart space uses the cursor price for every order type without reusing a previous candle', () => {
@@ -579,15 +779,18 @@ test('empty chart space uses the cursor price for every order type without reusi
     assert.equal(r.price, 6123); assert.equal(r.priceSource, 'crosshair');
     assert.equal(r.candle, undefined);
     assert.equal(r.stopLoss, undefined);
+    assert.equal(r.takeProfit, undefined);
   }
 });
 
-test('candle buffers use the hovered symbol tick size and keep at least two ticks beyond adjusted extremes', () => {
+test('candle buffers use the hovered symbol tick size and require point value for stop brackets', () => {
   const f = multiChartCaptureFixture({ minmov: 1, pricescale: 10, bars: { left: { 10: [1700000000, 100, 100.31, 99.89, 100] } } });
   assert.equal(f.capture(100, 300, 'buy', 'stop').price, 100.6);
   assert.equal(f.capture(100, 300, 'sell', 'stop').price, 99.6);
   const missingTick = multiChartCaptureFixture({ minmov: 0, bars: { right: { 10: [1700000000, 7500, 7502, 7498, 7501] } } });
   assert.throws(() => missingTick.capture(600, 100, 'buy', 'limit'), /tick size/);
+  const missingPointValue = multiChartCaptureFixture({ pointvalue: undefined, bars: { right: { 10: [1700000000, 7500, 7502, 7498, 7501] } } });
+  assert.throws(() => missingPointValue.capture(600, 100, 'buy', 'stop'), /point value/);
 });
 
 test('candle selection converts pointer X into the hovered pane canvas coordinates', () => {
@@ -769,7 +972,9 @@ test('delayed CME_MINI_DL and BATS feed aliases resolve via proSymbol/pro_name f
   assert.equal(sellLimitReq.price, 7670.75);
   assert.equal(sellStopReq.chartSymbol, 'CME_MINI:MES1!');
   assert.equal(sellStopReq.price, 7664.75);
-  assert.equal(sellStopReq.stopLoss, 7670.75);
+  // 5-point MES candle (2-tick span = 6 pts = $120 for 4 contracts < $200) -> widened to 10 pts ($200) SL and 20 pts ($400) TP
+  assert.equal(sellStopReq.stopLoss, 7674.75);
+  assert.equal(sellStopReq.takeProfit, 7644.75);
 
   // Replay Broker only tracks live replay quotes (7666.75) and orders under canonical CME_MINI:MES1!,
   // while CME_MINI_DL:MES1! would return stale quotes (7683.5) and drop orders.
@@ -809,7 +1014,8 @@ test('delayed CME_MINI_DL and BATS feed aliases resolve via proSymbol/pro_name f
   assert.equal(stopRes.uncertain, false);
   assert.equal(stopRes.symbol, 'CME_MINI:MES1!');
   assert.equal(stopRes.price, 7664.75);
-  assert.equal(stopRes.stopLoss, 7670.75);
+  assert.equal(stopRes.stopLoss, 7674.75);
+  assert.equal(stopRes.takeProfit, 7644.75);
 
   // Equity BATS feed alias on TradeStation resolves via symbolInfo().pro_name without proSymbol()
   const batsWidget = {

@@ -191,24 +191,46 @@ function createHudHarness({ modern = true, isReplayStarted = true, isAutoplaySta
   return { hud: windowObj.__tvOrderHud, windowObj, winListeners, docListeners, state, elementsById, dispose: () => windowObj.__tvOrderHud?.dispose() };
 }
 
-test('cursor menu distinguishes initial stops from adds and standalone prices', () => {
+test('cursor menu previews per-quantity SL and partial 2R TP limit and submits the selected quantity bracket', () => {
   const { windowObj, docListeners, elementsById, dispose } = createHudHarness();
   try {
     for (const candle of [true, false]) {
+      const submitted = [];
       windowObj.__tvOrderButtons = {
-        capture: (_, side, type) => ({
-          chartSymbol: 'CME_MINI:MES1!', price: 7600, priceSource: candle ? 'candle' : 'crosshair',
-          stopLoss: candle && type === 'stop' ? (side === 'buy' ? 7590 : 7610) : undefined,
-        }),
+        capture: (_, side, type, qty = 4) => {
+          const risk = 40 / qty;
+          return {
+            chartSymbol: 'CME_MINI:MES1!', price: 7600, priceSource: candle ? 'candle' : 'crosshair',
+            stopLoss: candle && type === 'stop' ? (side === 'buy' ? 7600 - risk : 7600 + risk) : undefined,
+            takeProfit: candle && type === 'stop' ? (side === 'buy' ? 7600 + risk * 2 : 7600 - risk * 2) : undefined,
+            takeProfitQty: candle && type === 'stop' ? Math.ceil(qty / 2) : undefined,
+          };
+        },
+        submit: req => submitted.push(req),
       };
       for (const fn of docListeners.get('pointerdown')) fn({
         isTrusted: true, button: 0, altKey: true, shiftKey: true, clientX: 200, clientY: 100,
         preventDefault() {}, stopImmediatePropagation() {},
       });
       const [, stops] = elementsById.get('tv-order-hud-menu').children;
-      assert.equal(stops.children[0].textContent, candle ? 'Stop · No new SL when adding' : 'Stop');
+      assert.equal(stops.children[0].textContent, candle ? 'Stop · No new SL/TP when adding' : 'Stop');
       const previews = stops.children.slice(1).map(row => row.children[0].children[1].textContent);
-      assert.deepEqual(previews, candle ? ['7600 · Initial SL 7590', '7600 · Initial SL 7610'] : ['7600', '7600']);
+      // Default preview shows the largest quantity (4 contracts: risk=10, TP=20 for 2 contracts)
+      assert.deepEqual(previews, candle ? ['7600 · SL 7590 · TP 2 @ 7620', '7600 · SL 7610 · TP 2 @ 7580'] : ['7600', '7600']);
+      if (candle) {
+        const buyRow = stops.children[1];
+        const buy1Btn = buyRow.children[1].children[0]; // sortedQtys = [1, 2, 3, 4]
+        buy1Btn.dispatch('mouseenter');
+        assert.equal(buyRow.children[0].children[1].textContent, '7600 · SL 7560 · TP 1 @ 7680');
+        buy1Btn.dispatch('mouseleave');
+        assert.equal(buyRow.children[0].children[1].textContent, '7600 · SL 7590 · TP 2 @ 7620');
+        buy1Btn.dispatch('click');
+        assert.equal(submitted.length, 1);
+        assert.equal(submitted[0].quantity, 1);
+        assert.equal(submitted[0].stopLoss, 7560);
+        assert.equal(submitted[0].takeProfit, 7680);
+        assert.equal(submitted[0].takeProfitQty, 1);
+      }
     }
   } finally {
     dispose();

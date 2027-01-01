@@ -79,24 +79,36 @@ to TradingView unless its profile is configured that way.
   the two-tick buffer. Explicit CLI `--price` continues to use the supplied price.
 - Buy Limit/Sell Stop must be below the market; Sell Limit/Buy Stop above it.
   Marketable/already-triggered prices are rejected. Pending orders can fill later.
-- Candle-based Buy Stop and Sell Stop entries normally include a native stop-loss
-  bracket. Buy Stop enters at high + 2 ticks with SL at low − 2 ticks. Sell Stop
-  enters at low − 2 ticks with SL at high + 2 ticks.
-- **Adding to a position places no new stop-loss.** This applies to a Buy Stop
-  while long or a Sell Stop while short on the same account and resolved contract.
-  The shortcut leaves existing stops and their quantities alone. Check the
-  quantity covered after adding. A pending add stays standalone even if you
-  close the position before it fills.
+- Candle-based Buy Stop and Sell Stop entries normally include a native
+  stop-loss bracket (no native take-profit) plus a separate opposite-side
+  partial take-profit **Limit** order at 2R for **50% rounded up**
+  (`Math.ceil(quantity / 2)`: 4→2, 3→2, 2→1, 1→1). Buy Stop enters at
+  high + 2 ticks with a candidate SL at low − 2 ticks (and a separate Sell Limit
+  at 2R); Sell Stop enters at low − 2 ticks with a candidate SL at high + 2 ticks
+  (and a separate Buy Limit at 2R). If the dollar loss on that two-tick candle
+  stop is less than $200 for the order's contract size and instrument point
+  value, the SL widens to $200 (rounded up to the next valid tick when $200 is
+  not an exact tick multiple); otherwise the two-tick candle SL is used. The 2R
+  limit price is placed at twice the actual stop-loss distance from entry.
+- Because the partial take-profit is a separate unlinked Limit order (allowing
+  partial exits), `F19` cancels both pending orders; if you cancel the entry or
+  get stopped out manually, cancel any remaining working partial Limit order.
+- **Adding to a position places no new stop-loss or partial take-profit.** This
+  applies to a Buy Stop while long or a Sell Stop while short on the same
+  account and resolved contract. The shortcut leaves existing stops, targets,
+  and their quantities alone. Check the quantity covered after adding. A pending
+  add stays standalone even if you close the position before it fills.
 - The shortcut checks filled positions at submission. Pending entries alone
-  do not count. Flat and opposite-side orders keep the usual bracket. If the
-  position cannot be determined or the bracket decision changes during
-  preparation, the shortcut rejects the request. Limits and empty-space orders
-  remain standalone. No take-profit is added.
-- For bracketed orders the broker must advertise native order-bracket and stop-loss support.
-  The shortcut verifies the requested SL survives preparation and is attached in
-  the order read-back (or as a linked protective stop). If an entry is acknowledged
-  but its protection cannot be verified, the queue blocks for manual inspection;
-  it never retries the entry or submits a separate unlinked protective order.
+  do not count. Flat and opposite-side orders keep the usual entry+SL and
+  partial 2R limit. If the position cannot be determined or the decision changes
+  during preparation, the shortcut rejects the request. Limits and empty-space
+  orders remain standalone.
+- For initial candle stop entries the broker must advertise native order-bracket
+  and stop-loss support. Both the entry+SL and the partial Limit order are
+  prepared before submission. The partial Limit is submitted only after the
+  entry and its SL are verified in read-back. If an entry is acknowledged but
+  its SL or partial Limit read-back cannot be verified, the queue blocks for
+  manual inspection; it never retries automatically.
 - Each press creates a separate DAY entry, without ticket reuse, modification,
   or cancellation. Existing orders and positions are preserved
   by entry shortcuts; F19 is the explicit account-wide cancellation action.
@@ -142,7 +154,7 @@ In `--auto` mode:
   it onto the bottom chart bar to pin them again. The helper remembers this
   choice and leaves the selected drawing’s editing toolbar alone.
 - **Replay 6:30 AM Pacific switcher (`⇧⌥D`)**: when in Replay mode, the HUD pill adds compact `‹` / date / `›` controls to jump directly to any date right before **6:30 AM Pacific** (next bar step reveals the 6:30 AM candle, skipping weekends on `‹`/`›` and requiring a second click if the current replay session has trades). Press `⇧⌥D` from any chart to open the date picker.
-- **Cursor order menu (`⇧⌥+Click`)**: Shift+Option+Click on any candle or empty price level to open a quick order menu right at the cursor with live entry and stop-loss previews for `Buy Stop`, `Buy Limit`, `Sell Limit`, and `Sell Stop`.
+- **Cursor order menu (`⇧⌥+Click`)**: Shift+Option+Click on any candle or empty price level to open a quick order menu right at the cursor with live per-quantity entry, stop-loss, and 2R take-profit previews for `Buy Stop`, `Buy Limit`, `Sell Limit`, and `Sell Stop`.
 - Pass `--no-hud` to disable the on-chart HUD or `--lock-live` to start with live accounts locked until unlocked in the pill.
 - All legacy single-tab pinned modes (`--connected`, `--paper`, `--replay`, `--live-*`, `--demo-*`, `--dry-run-*`) remain supported.
 

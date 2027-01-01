@@ -18,11 +18,20 @@ import { OrderButtonQueue } from '../src/core/order-button-queue.js';
 export const socketPath = join(tmpdir(), `tv-order-buttons-${process.getuid()}.sock`);
 
 function orderSummary(result) {
-  const protection = result.scaleIn ? ' · add, no new SL' : result.stopLoss !== undefined ? ` · SL ${result.stopLoss}` : '';
+  const tpPart = result.takeProfit !== undefined
+    ? ` · TP ${result.takeProfitQty ?? Math.ceil(result.quantity / 2)} @ ${result.takeProfit}`
+    : '';
+  const protection = result.scaleIn
+    ? ' · add, no new SL/TP'
+    : result.stopLoss !== undefined
+      ? ` · SL ${result.stopLoss}${tpPart}`
+      : '';
   return `${result.side} ${result.type} ${result.quantity} @ ${result.price}${protection} · ${result.symbol}`;
 }
 
 export function installKeys(mode, quantities, ownerId, brokerLabel) {
+  const MIN_STOP_LOSS_DOLLARS = 200;
+  const TAKE_PROFIT_RR = 2;
   if (!document.body) { document.addEventListener('DOMContentLoaded', () => installKeys(mode, quantities, ownerId, brokerLabel), { once: true }); return; }
   window.__tvOrderButtons?.dispose();
   document.getElementById('tv-order-buttons-status')?.remove();
@@ -42,10 +51,10 @@ export function installKeys(mode, quantities, ownerId, brokerLabel) {
   const feedback = text => enqueue({ feedback: text });
   feedback(mode === 'auto' ? 'AUTO ORDER SHORTCUTS · active on all charts' : mode === 'replay' ? 'REPLAY TRADING · historical simulated orders enabled' : mode === 'paper' ? 'PAPER TRADING · independent simulated orders enabled' : mode === 'connected' ? `${brokerLabel} · connected-account order shortcuts enabled` : mode === 'live' ? `LIVE ${brokerLabel} · real order submission enabled` : mode === 'broker-demo' ? `${brokerLabel} DEMO · simulated orders enabled` : `${brokerLabel} DRY RUN · nothing will be submitted`);
   const seriesSymbol = s => s?.proSymbol?.() || s?.symbolInfo?.()?.pro_name || s?.symbol?.();
-  const capture = (requirePrice = true, side, type) => {
+  const capture = (requirePrice = true, side, type, quantity = quantities[0]) => {
     if (!document.hasFocus() || document.visibilityState !== 'visible') throw new Error('Focus the connected TradingView tab');
     const trading = window.TradingViewApi?._tradingService?.trading();
-    let price, chartId, candle, stopLoss;
+    let price, chartId, candle, stopLoss, takeProfit, takeProfitQty;
     let priceSource = 'crosshair';
     let chartSymbol = trading.linking().value().symbol;
     if (requirePrice) {
@@ -79,13 +88,27 @@ export function installKeys(mode, quantities, ownerId, brokerLabel) {
           const above = (side === 'buy') === (type === 'stop');
           // Align adjusted historical extremes outward before buffering so the
           // final valid order price stays at least two ticks beyond the candle.
-          price = above ? (Math.ceil(bar[2] / tick - 1e-8) + 2) * tick : (Math.floor(bar[3] / tick + 1e-8) - 2) * tick;
-          price = Math.round(price * 1e8) / 1e8;
+          const high = Math.round(((Math.ceil(bar[2] / tick - 1e-8) + 2) * tick) * 1e8) / 1e8;
+          const low = Math.round(((Math.floor(bar[3] / tick + 1e-8) - 2) * tick) * 1e8) / 1e8;
+          price = above ? high : low;
           priceSource = 'candle';
-          candle = { time: bar[0], high: bar[2], low: bar[3], tickSize: tick };
+          const rawPointValue = Number(info?.pointvalue);
+          const pointValue = Number.isFinite(rawPointValue) && rawPointValue > 0
+            ? rawPointValue
+            : (['stock', 'dr', 'fund', 'etf', 'crypto', 'spot'].includes(info?.type) ? 1 : NaN);
+          candle = { time: bar[0], high: bar[2], low: bar[3], tickSize: tick, ...(Number.isFinite(pointValue) ? { pointValue } : {}) };
           if (type === 'stop') {
-            stopLoss = side === 'buy' ? (Math.floor(bar[3] / tick + 1e-8) - 2) * tick : (Math.ceil(bar[2] / tick - 1e-8) + 2) * tick;
-            stopLoss = Math.round(stopLoss * 1e8) / 1e8;
+            if (!Number.isFinite(pointValue) || pointValue <= 0) throw new Error('Chart point value is not ready');
+            if (!Number.isSafeInteger(quantity) || quantity < 1) throw new Error('Quantity must be a positive whole number');
+            const candleStopLoss = side === 'buy' ? low : high;
+            const candleRiskTicks = Math.round(Math.abs(price - candleStopLoss) / tick);
+            const dollarPerTick = pointValue * tick * quantity;
+            const minRiskTicks = Math.ceil(MIN_STOP_LOSS_DOLLARS / dollarPerTick - 1e-9);
+            const riskTicks = Math.max(candleRiskTicks, minRiskTicks);
+            const riskDistance = riskTicks * tick;
+            stopLoss = Math.round((side === 'buy' ? price - riskDistance : price + riskDistance) * 1e8) / 1e8;
+            takeProfit = Math.round((side === 'buy' ? price + riskDistance * TAKE_PROFIT_RR : price - riskDistance * TAKE_PROFIT_RR) * 1e8) / 1e8;
+            takeProfitQty = Math.ceil(quantity / 2);
           }
         }
       }
@@ -102,7 +125,7 @@ export function installKeys(mode, quantities, ownerId, brokerLabel) {
       accountType: broker?.currentAccountType?.(),
       liveLocked,
     } : {};
-    return { price, chartId, priceSource, ...(candle ? { candle } : {}), ...(stopLoss !== undefined ? { stopLoss } : {}), capturedAt: Date.now(), chartSymbol, ...autoMeta,
+    return { price, chartId, priceSource, ...(candle ? { candle } : {}), ...(stopLoss !== undefined ? { stopLoss } : {}), ...(takeProfit !== undefined ? { takeProfit } : {}), ...(takeProfitQty !== undefined ? { takeProfitQty } : {}), capturedAt: Date.now(), chartSymbol, ...autoMeta,
       ...(meta?.id === 'REPLAYBROKER' ? { replaySession: broker.sessionId(), replayTime: typeof replayTime?.value === 'function' ? replayTime.value() : replayTime } : {}) };
   };
   const onKey = e => {
@@ -121,7 +144,7 @@ export function installKeys(mode, quantities, ownerId, brokerLabel) {
       }
       const [side, type] = [['buy', 'limit'], ['buy', 'stop'], ['sell', 'limit'], ['sell', 'stop']][index];
       const quantity = quantities[e.ctrlKey ? (e.shiftKey ? 3 : 2) : (e.shiftKey ? 1 : 0)];
-      enqueue({ request: { id: crypto.randomUUID(), side, type, quantity, ...capture(true, side, type) } });
+      enqueue({ request: { id: crypto.randomUUID(), side, type, quantity, ...capture(true, side, type, quantity) } });
     } catch (error) { feedback(error.message); }
   };
   document.addEventListener('keydown', onKey, true);
@@ -760,7 +783,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       await reconnectTo(targetId);
       const priceIndex = args.indexOf('--price');
       const snap = await sessionSnapshot();
-      const capture = priceIndex < 0 ? await evaluate(`window.__tvOrderButtons.capture(true,${JSON.stringify(side)},${JSON.stringify(type)})`) : { price: Number(args[priceIndex + 1]), capturedAt: Date.now(), chartSymbol: snap.chartSymbol, brokerId: snap.brokerId, broker: snap.broker, account: snap.account, accountType: snap.accountType, replaySession: snap.replaySession, replayTime: snap.replayTime };
+      const capture = priceIndex < 0 ? await evaluate(`window.__tvOrderButtons.capture(true,${JSON.stringify(side)},${JSON.stringify(type)},${JSON.stringify(Number(qty))})`) : { price: Number(args[priceIndex + 1]), capturedAt: Date.now(), chartSymbol: snap.chartSymbol, brokerId: snap.brokerId, broker: snap.broker, account: snap.account, accountType: snap.accountType, replaySession: snap.replaySession, replayTime: snap.replayTime };
       const result = await send({ action: 'order', targetId, request: { id: randomUUID(), side, type, quantity: Number(qty), ...capture } });
       console.log(JSON.stringify(result, null, 2));
       if (result.error) process.exitCode = 1;
